@@ -227,6 +227,9 @@ impl Palette {
     }
 }
 
+#[path = "canvas_roadmap.rs"]
+mod roadmap;
+
 /// Per-frame highlight state.
 pub struct Highlight {
     pub selected: Option<NodeRef>,
@@ -236,6 +239,14 @@ pub struct Highlight {
     pub hovered_edge: Option<usize>,
     /// Highlighted tags, by index into the diagram's tags.
     pub tags: HashSet<usize>,
+    /// Roadmaps: the selected milestone (lights everything planned up to it).
+    pub milestone: Option<usize>,
+    /// Roadmaps: highlight open tickets.
+    pub focus_open: bool,
+    /// Roadmaps: the selected edge (relationship index).
+    pub selected_edge: Option<usize>,
+    /// Roadmaps: a dependency or conflict being drawn (screen coordinates).
+    pub link: Option<(Pos2, Pos2, crate::model::RelKind)>,
 }
 
 /// One painted edge segment, for hover detection.
@@ -251,6 +262,8 @@ pub struct Canvas<'a> {
     pub cam: Camera,
     pub pal: &'a Palette,
     pub hl: &'a Highlight,
+    /// Labels painted last, above all boxes (see `paint_late`).
+    pub late: &'a std::cell::RefCell<Vec<(Pos2, String, Color32)>>,
 }
 
 impl Canvas<'_> {
@@ -317,6 +330,9 @@ impl Canvas<'_> {
     }
 
     pub fn group_frame(&self, scene: &Scene, g: usize) {
+        if scene.is_roadmap() {
+            return self.epic_row(scene, g);
+        }
         let r = self.screen(scene.group_rect(g, Which::Shown));
         if !self.visible(r) {
             return;
@@ -409,6 +425,9 @@ impl Canvas<'_> {
     }
 
     pub fn collapsed_group(&self, scene: &Scene, g: usize) {
+        if scene.is_roadmap() {
+            return self.epic_summary(scene, g);
+        }
         let r = self.screen(scene.group_rect(g, Which::Shown));
         if !self.visible(r) {
             return;
@@ -537,6 +556,9 @@ impl Canvas<'_> {
     }
 
     pub fn entity(&self, scene: &Scene, e: usize) {
+        if scene.is_roadmap() {
+            return self.ticket(scene, e);
+        }
         let r = self.screen(scene.entity_rect(e, Which::Shown));
         if !self.visible(r) {
             return;
@@ -891,7 +913,13 @@ impl Canvas<'_> {
                 ) else {
                     continue;
                 };
-                let width = if lit { 2.0 } else { 1.3 };
+                if rel.kind != crate::model::RelKind::Er {
+                    self.roadmap_edge(scene, ri, ra, rb, edge, off, lit, &mut hits, i);
+                    continue;
+                }
+                let selected = self.hl.selected_edge == Some(ri);
+                let color = if selected { self.pal.accent } else { color };
+                let width = if selected { 3.6 } else if lit { 2.0 } else { 1.3 };
                 self.line(pa, pb, Stroke::new(width, color), rel.identifying);
                 self.cardinality(pa, dir, card_a, Stroke::new(width, color));
                 self.cardinality(pb, -dir, card_b, Stroke::new(width, color));
@@ -1092,6 +1120,17 @@ pub fn distance_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ticket_looks_follow_plan_muting_and_focus() {
+        use crate::roadmap::Plan;
+        use roadmap::{TicketLook, ticket_look};
+        assert_eq!(ticket_look(Plan::In(0), false, true, false), TicketLook::Engraved { lit: true });
+        assert_eq!(ticket_look(Plan::Undecided, false, false, true), TicketLook::Floating { highlight: true });
+        assert_eq!(ticket_look(Plan::Undecided, false, false, false), TicketLook::Floating { highlight: false });
+        assert_eq!(ticket_look(Plan::WontDo, true, false, true), TicketLook::Muted);
+        assert_eq!(ticket_look(Plan::In(1), true, false, false), TicketLook::Muted, "muted by a won't-do prerequisite");
+    }
+
     use super::*;
 
     #[test]
@@ -1121,5 +1160,16 @@ mod tests {
         let before = cam.to_world(canvas, s);
         cam.zoom_around(canvas, s, 1.7);
         assert!((cam.to_world(canvas, s) - before).length() < 1e-3);
+    }
+
+    #[test]
+    fn flags_keep_their_colour_when_the_edge_is_selected() {
+        use crate::model::RelKind;
+        use crate::roadmap::FlagKind;
+        use roadmap::{EdgeTone, edge_tone};
+        assert_eq!(edge_tone(RelKind::Dependency, Some(FlagKind::NeedsLater), true), EdgeTone::Flag(FlagKind::NeedsLater));
+        assert_eq!(edge_tone(RelKind::Dependency, None, true), EdgeTone::Selected);
+        assert_eq!(edge_tone(RelKind::Conflict, None, false), EdgeTone::Conflict);
+        assert_eq!(edge_tone(RelKind::Dependency, None, false), EdgeTone::Plain);
     }
 }

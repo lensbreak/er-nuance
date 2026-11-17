@@ -68,6 +68,18 @@ impl Entity {
     }
 }
 
+/// What an edge means.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RelKind {
+    /// An ER relationship with cardinalities.
+    #[default]
+    Er,
+    /// Roadmap: `a` (the prerequisite) comes before `b` (the dependent).
+    Dependency,
+    /// Roadmap: `a` and `b` exclude each other (undirected).
+    Conflict,
+}
+
 #[derive(Clone, Debug)]
 pub struct Relationship {
     pub a: usize,
@@ -77,6 +89,7 @@ pub struct Relationship {
     /// Solid line (`--`) vs. dashed (`..`).
     pub identifying: bool,
     pub label: String,
+    pub kind: RelKind,
 }
 
 /// A group declared in the source, by entity id.
@@ -94,6 +107,8 @@ pub struct Diagram {
     /// Every tag, in order of first appearance; a tag's position picks its color.
     pub tags: Vec<String>,
     pub warnings: Vec<String>,
+    /// Set for roadmaps (flowchart sources); `None` for ER diagrams.
+    pub roadmap: Option<crate::roadmap::Roadmap>,
     index: HashMap<String, usize>,
 }
 
@@ -114,6 +129,10 @@ impl Diagram {
         });
         self.index.insert(id.to_owned(), i);
         i
+    }
+
+    pub fn is_roadmap(&self) -> bool {
+        self.roadmap.is_some()
     }
 
     pub fn tag_index(&self, tag: &str) -> Option<usize> {

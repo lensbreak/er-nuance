@@ -10,12 +10,17 @@ use egui::{
 use crate::canvas::{Camera, Canvas, Highlight, Palette, distance_to_segment};
 use crate::diff::{self, DiffMarks, Status};
 use crate::grouping::GroupingMode;
-use crate::model::Diagram;
+use crate::model::{Diagram, RelKind};
 use crate::palette::{CommandPalette, Item};
 use crate::picker::{Picked, Picker, Purpose};
-use crate::scene::{Font, Measure, NodeRef, SavedLayout, Scene, Which};
+use crate::scene::{Font, Hit, Measure, NodeRef, SavedLayout, Scene, Which};
+use crate::editor::{self, Editor};
+use crate::roadmap::{Plan, Rating, RatingKind};
+use crate::roadmap_edit::Change;
 use crate::source::{Side, Source};
 use crate::vcs::{self, Rev};
+
+mod er;
 
 const SEARCH_ID: &str = "entity-search";
 /// The project's home, from `Cargo.toml`.
@@ -69,6 +74,8 @@ const DESC_ZOOM_OFF: f32 = 0.45;
 enum Drag {
     Pan,
     Node(NodeRef),
+    /// Roadmaps: drawing a dependency (Shift-drag) or conflict (Alt-drag) from this ticket.
+    Link { from: usize, kind: RelKind },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -123,11 +130,56 @@ pub(crate) enum Action {
     Paste,
     /// Show the "About ER Nuance" window.
     ShowAbout,
+    /// Roadmaps: select a milestone (or none).
+    SelectMilestone(Option<usize>),
+    /// Roadmaps: highlight open tickets.
+    ToggleFocusOpen,
+    LoadRoadmapExample,
     /// Open the GitHub repository in the browser.
     OpenGithub,
     /// Open the text in the paste window.
     OpenPasted,
+    /// Roadmaps: undo / redo the last edit.
+    Undo,
+    Redo,
+    /// Save the roadmap to a file (a download in the browser).
+    SaveAs,
+    /// Roadmaps: plan a ticket, or every ticket of an epic.
+    SetPlan(NodeRef, Plan),
+    SetRating(usize, RatingKind, Rating),
+    /// Roadmaps: plan the selected ticket or epic in the selected milestone (W).
+    PlanSelected,
+    /// A roadmap ticket was dropped after dragging: re-plan it if it changed columns.
+    DropTicket(NodeRef),
+    /// Open the milestone name editor: rename this one, or `None` for a new one.
+    MilestoneEdit(Option<usize>),
+    CommitMilestone,
+    /// Move a milestone earlier (`true`) or later.
+    MoveMilestone(usize, bool),
+    /// Remove a milestone; asks first if tickets are planned in it.
+    RemoveMilestone(usize),
+    ConfirmRemoveMilestone,
+    /// Roadmaps: add a dependency (a before b) or a conflict between two tickets.
+    AddEdge(usize, usize, RelKind),
+    /// Select a roadmap edge (relationship index), or none.
+    SelectEdge(Option<usize>),
+    RemoveEdge(usize),
+    /// Open the label editor for this edge.
+    EditEdgeLabel(usize),
+    CommitEdgeLabel,
     ExitDiff,
+    /// ER diagrams: open the rename window for this entity.
+    RenameEntity(usize),
+    /// ER diagrams: ask whether to delete this entity.
+    DeleteEntity(usize),
+    /// ER diagrams: open the "add entity" window.
+    AddEntity,
+    EditDescription(usize),
+    /// ER diagrams: edit a field of an entity (`None`: add one).
+    EditField(usize, Option<usize>),
+    DeleteField(usize, usize),
+    /// Move a field up (`true`) or down within its block.
+    MoveField(usize, usize, bool),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -153,6 +205,8 @@ pub struct ErApp {
     focus_search: bool,
     drag: Option<Drag>,
     context_node: Option<NodeRef>,
+    /// ER diagrams: the relationship right-clicked (when no node was).
+    context_edge: Option<usize>,
     hovered_edge: Option<usize>,
     show_help: bool,
     palette: Option<CommandPalette>,
@@ -173,8 +227,30 @@ pub struct ErApp {
     panels_hidden: bool,
     /// Highlighted tags, by name (so they survive reloads).
     tag_highlight: std::collections::BTreeSet<String>,
+    /// Roadmaps: the selected milestone.
+    milestone: Option<usize>,
+    /// Roadmaps: highlight open tickets.
+    focus_open: bool,
     dirty_at: Option<f64>,
     status: String,
+    /// Roadmap edits, for undo / redo.
+    editor: Editor,
+    /// An in-memory roadmap was edited and not saved yet.
+    unsaved: bool,
+    /// The window title without the unsaved mark.
+    title: String,
+    /// The open milestone name editor: which milestone (`None`: a new one) and the name typed.
+    milestone_editor: Option<(Option<usize>, String)>,
+    /// Roadmaps: the selected edge (relationship index).
+    selected_edge: Option<usize>,
+    /// The open edge label editor: relationship index and the label typed.
+    label_editor: Option<(usize, String)>,
+    /// ER diagrams: the open edit windows.
+    er: er::ErEdit,
+    /// Asking whether to remove this milestone and move its tickets to undecided.
+    confirm_remove: Option<usize>,
+    /// Set when a browser download of *Save as…* finished.
+    saved: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ErApp {
@@ -195,6 +271,7 @@ impl ErApp {
             focus_search: false,
             drag: None,
             context_node: None,
+            context_edge: None,
             hovered_edge: None,
             show_help: false,
             palette: None,
@@ -214,8 +291,19 @@ impl ErApp {
             desc_toggle: false,
             panels_hidden: false,
             tag_highlight: Default::default(),
+            milestone: None,
+            focus_open: false,
             dirty_at: None,
             status: String::new(),
+            editor: Editor::default(),
+            unsaved: false,
+            title: String::new(),
+            milestone_editor: None,
+            confirm_remove: None,
+            selected_edge: None,
+            label_editor: None,
+            er: er::ErEdit::default(),
+            saved: Default::default(),
         }
     }
 
@@ -259,6 +347,11 @@ impl ErApp {
             .as_ref()
             .map(|s| s.tags.iter().cloned().collect())
             .unwrap_or_default();
+        self.focus_open = saved.as_ref().is_some_and(|s| s.focus_open);
+        self.milestone = saved.as_ref().and_then(|s| s.milestone.as_ref()).and_then(|name| {
+            let rm = self.scene.as_ref()?.diagram.roadmap.as_ref()?;
+            rm.milestones.iter().position(|m| m == name)
+        });
         match saved.and_then(|s| s.camera) {
             Some([x, y, z]) => {
                 self.cam = Camera {
@@ -270,7 +363,349 @@ impl ErApp {
         }
         self.cam_goal = None;
         self.selected = None;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("ER Nuance — {title}")));
+        self.editor = Editor::default();
+        self.unsaved = false;
+        self.selected_edge = None;
+        self.label_editor = None;
+        self.er = er::ErEdit { shared: std::mem::take(&mut self.er.shared), ..Default::default() };
+        self.milestone_editor = None;
+        self.confirm_remove = None;
+        self.title = title;
+        self.show_title(ctx);
+    }
+
+    fn show_title(&self, ctx: &Context) {
+        let mark = if self.unsaved { "• " } else { "" };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{mark}ER Nuance — {}", self.title)));
+    }
+
+    /// The current view state, as saved next to the file.
+    fn saved_layout(&self) -> Option<SavedLayout> {
+        let mut saved = self.scene.as_ref()?.to_saved(self.camera_array());
+        saved.descriptions = self.desc_toggle;
+        saved.panels_hidden = self.panels_hidden;
+        saved.tags = self.tag_highlight.iter().cloned().collect();
+        saved.milestone = self.milestone_name();
+        saved.focus_open = self.focus_open;
+        Some(saved)
+    }
+
+    // ---- editing roadmaps ----------------------------------------------------------------------
+
+    /// Builds a change on the current text, writes it, and reloads keeping the layout.
+    fn edit(&mut self, ctx: &Context, label: &str, build: impl FnOnce(&str) -> Result<Change, String>) -> bool {
+        let Some(Source::View(side)) = &mut self.source else {
+            self.status = "Cannot edit: only a single diagram can be edited".to_owned();
+            return false;
+        };
+        let result = self.editor.commit(side, label, build).map_err(|e| format!("Cannot save the edit: {e}"));
+        self.after_edit(ctx, result)
+    }
+
+    fn after_edit(&mut self, ctx: &Context, result: Result<String, String>) -> bool {
+        match result {
+            Ok(status) => {
+                if matches!(self.source, Some(Source::View(Side::Text { .. }))) {
+                    self.unsaved = true;
+                }
+                self.reload(ctx);
+                self.status = status;
+                self.show_title(ctx);
+                true
+            }
+            Err(e) => {
+                let mut cs = e.chars();
+                self.status = cs.next().map(|c| c.to_uppercase().chain(cs).collect()).unwrap_or_default();
+                false
+            }
+        }
+    }
+
+    fn undo_redo(&mut self, ctx: &Context, redo: bool) {
+        let Some(Source::View(side)) = &mut self.source else { return };
+        let result = if redo { self.editor.redo(side) } else { self.editor.undo(side) };
+        self.after_edit(ctx, result);
+    }
+
+    /// Plans a ticket or every ticket of an epic; conflicting tickets switch to won't do.
+    fn set_plan(&mut self, ctx: &Context, n: NodeRef, plan: Plan) -> bool {
+        let Some(scene) = &self.scene else { return false };
+        let Some(rm) = &scene.diagram.roadmap else { return false };
+        if let Plan::In(m) = plan
+            && m >= rm.milestones.len()
+        {
+            self.status = "Select a milestone first".to_owned();
+            return false;
+        }
+        let tickets = match n {
+            NodeRef::Entity(e) => vec![e],
+            NodeRef::Group(g) => scene.grouping.groups[g].members.clone(),
+        };
+        let changes = crate::roadmap::plan_changes(&scene.diagram, &tickets, plan);
+        if changes.is_empty() {
+            self.status = "Nothing to change".to_owned();
+            return false;
+        }
+        let word = |p: Plan| match p {
+            Plan::In(m) => rm.milestones.get(m).cloned(),
+            Plan::WontDo => Some("no".to_owned()),
+            Plan::Undecided => None,
+        };
+        let plans: Vec<(String, Option<String>)> =
+            changes.iter().map(|&(e, p)| (scene.diagram.entities[e].id.clone(), word(p))).collect();
+        let name = |e: usize| scene.diagram.entities[e].display_name().to_owned();
+        let subject = match n {
+            NodeRef::Entity(e) => name(e),
+            NodeRef::Group(g) => format!("{} ({} tickets)", scene.grouping.groups[g].name, tickets.len()),
+        };
+        let what = match plan {
+            Plan::In(m) => format!("will do in {}", rm.milestones.get(m).map_or("?", String::as_str)),
+            Plan::WontDo => "won't do".to_owned(),
+            Plan::Undecided => "undecided".to_owned(),
+        };
+        let switched: Vec<String> = changes.iter().filter(|(e, _)| !tickets.contains(e)).map(|&(e, _)| name(e)).collect();
+        let mut label = format!("{subject}: {what}");
+        if !switched.is_empty() {
+            label += &format!(" · {} switched to won't do (conflict)", switched.join(", "));
+        }
+        self.edit(ctx, &label, |text| crate::roadmap_edit::set_plans(text, &plans))
+    }
+
+    /// The milestone name editor, the "remove milestone?" question and the edge label editor.
+    fn milestone_windows(&mut self, ctx: &Context, now: f64) {
+        let mut act = None;
+        if let Some((i, name)) = &mut self.milestone_editor {
+            let (mut open, mut cancel) = (true, false);
+            let title = if i.is_some() { "Rename milestone" } else { "Add milestone" };
+            egui::Window::new(title).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+                let resp = ui.add(egui::TextEdit::singleline(name).hint_text("v1.2.0").desired_width(220.0));
+                if !resp.has_focus() && !resp.lost_focus() {
+                    resp.request_focus();
+                }
+                ui.label(RichText::new("No spaces; unique.").weak());
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() || enter {
+                        act = Some(Action::CommitMilestone);
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                        cancel = true;
+                    }
+                });
+            });
+            if !open || cancel {
+                self.milestone_editor = None;
+                act = None;
+            }
+        }
+        if let Some(i) = self.confirm_remove {
+            let n = self.planned_in(i);
+            let name = self.milestone_names().get(i).cloned().unwrap_or_default();
+            egui::Window::new("Remove milestone").collapsible(false).resizable(false).show(ctx, |ui| {
+                ui.label(format!("{n} ticket{} planned in {name}. Remove the milestone and move them to undecided?", if n == 1 { " is" } else { "s are" }));
+                ui.horizontal(|ui| {
+                    if ui.button("Remove").clicked() {
+                        act = Some(Action::ConfirmRemoveMilestone);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_remove = None;
+                    }
+                });
+            });
+        }
+        if let Some((ri, label)) = &mut self.label_editor {
+            let what = self.scene.as_ref().and_then(|s| {
+                let r = s.diagram.relationships.get(*ri)?;
+                let name = |e: usize| s.diagram.entities[e].display_name().to_owned();
+                Some(match r.kind {
+                    RelKind::Conflict => format!("{} — {}", name(r.a), name(r.b)),
+                    _ => format!("{} → {}", name(r.a), name(r.b)),
+                })
+            });
+            let (mut open, mut cancel) = (true, false);
+            egui::Window::new("Edge label").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+                ui.label(what.unwrap_or_default());
+                let resp = ui.add(egui::TextEdit::singleline(label).hint_text("no label").desired_width(260.0));
+                if !resp.has_focus() && !resp.lost_focus() {
+                    resp.request_focus();
+                }
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() || enter {
+                        act = Some(Action::CommitEdgeLabel);
+                    }
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                        cancel = true;
+                    }
+                });
+            });
+            if !open || cancel {
+                self.label_editor = None;
+                act = act.filter(|a| !matches!(a, Action::CommitEdgeLabel));
+            }
+        }
+        if let Some(a) = act {
+            self.apply(ctx, a, now);
+        }
+    }
+
+    /// Where a roadmap edge is written and what it connects: (line, a's id, b's id, kind).
+    fn edge_info(&mut self, ri: usize) -> Option<(crate::roadmap::EdgeLine, String, String, RelKind)> {
+        let d = &self.scene.as_ref()?.diagram;
+        let rel = d.relationships.get(ri)?;
+        let at = *d.roadmap.as_ref()?.edge_lines.get(ri)?;
+        Some((at, d.entities[rel.a].id.clone(), d.entities[rel.b].id.clone(), rel.kind))
+    }
+
+    fn add_edge(&mut self, ctx: &Context, a: usize, b: usize, kind: RelKind) {
+        let Some(d) = self.scene.as_ref().map(|s| &s.diagram) else { return };
+        if a == b {
+            self.status = "A ticket cannot depend on or conflict with itself".to_owned();
+            return;
+        }
+        let exists = d.relationships.iter().any(|r| {
+            r.kind == kind && ((r.a, r.b) == (a, b) || (kind == RelKind::Conflict && (r.a, r.b) == (b, a)))
+        });
+        let (ia, ib) = (d.entities[a].id.clone(), d.entities[b].id.clone());
+        if exists {
+            self.status = format!("There is already a {}", edge_words(&ia, &ib, kind));
+            return;
+        }
+        let what = if kind == RelKind::Conflict { "conflict added" } else { "dependency added" };
+        self.edit(ctx, &format!("{what}: {}", edge_words(&ia, &ib, kind)), |t| crate::roadmap_edit::add_edge(t, &ia, &ib, kind, ""));
+    }
+
+    /// Whether the open diagram can be edited: a single diagram (not a comparison).
+    fn editable(&self) -> bool {
+        matches!(self.source, Some(Source::View(_)))
+    }
+
+    fn milestone_names(&self) -> Vec<String> {
+        let rm = self.scene.as_ref().and_then(|s| s.diagram.roadmap.as_ref());
+        rm.map(|r| r.milestones.clone()).unwrap_or_default()
+    }
+
+    /// How many tickets are planned in milestone `i`.
+    fn planned_in(&self, i: usize) -> usize {
+        let rm = self.scene.as_ref().and_then(|s| s.diagram.roadmap.as_ref());
+        rm.map_or(0, |r| r.tickets.iter().filter(|t| t.plan == Plan::In(i)).count())
+    }
+
+    /// Adds or renames a milestone from the name editor; it stays open if the name is refused.
+    fn commit_milestone(&mut self, ctx: &Context) {
+        let Some((i, name)) = self.milestone_editor.clone() else { return };
+        let name = name.trim().to_owned();
+        let ok = match i {
+            None => self.edit(ctx, &format!("added milestone {name}"), |t| crate::roadmap_edit::add_milestone(t, &name)),
+            Some(i) => {
+                let Some(old) = self.milestone_names().get(i).cloned() else { return };
+                let was = self.milestone;
+                let ok = self.edit(ctx, &format!("renamed milestone {old} to {name}"), |t| crate::roadmap_edit::rename_milestone(t, &old, &name));
+                if ok && was == Some(i) {
+                    self.milestone = was;
+                }
+                ok
+            }
+        };
+        if ok {
+            self.milestone_editor = None;
+        }
+    }
+
+    fn remove_milestone(&mut self, ctx: &Context, i: usize) {
+        let Some(name) = self.milestone_names().get(i).cloned() else { return };
+        let n = self.planned_in(i);
+        let moved = if n > 0 { format!(" · {n} ticket{} now undecided", if n == 1 { "" } else { "s" }) } else { String::new() };
+        self.edit(ctx, &format!("removed milestone {name}{moved}"), |t| crate::roadmap_edit::remove_milestone(t, &name));
+    }
+
+    /// After dragging a roadmap ticket: into another milestone's column re-plans it, into the open
+    /// area makes it undecided (and it stays where it was dropped). Otherwise the usual rules:
+    /// planned tickets go back to their cell, floating ones stay.
+    fn drop_ticket(&mut self, ctx: &Context, n: NodeRef) {
+        let editable = self.editable();
+        let Some(scene) = &mut self.scene else { return };
+        let NodeRef::Entity(e) = n else { return scene.drag_finished(n) };
+        let center = scene.entity_rect(e, Which::Target).center();
+        let plan = match (scene.column_of(e), scene.drop_column(e)) {
+            (Some(a), Some(b)) if a != b => Some(Plan::In(b)),
+            (Some(_), None) if center.x >= 0.0 => Some(Plan::Undecided),
+            (None, Some(b)) => Some(Plan::In(b)),
+            _ => None,
+        };
+        let replanned = editable && plan.is_some_and(|p| self.set_plan(ctx, n, p));
+        let Some(scene) = &mut self.scene else { return };
+        if replanned && scene.column_of(e).is_none() {
+            let d = center - scene.entity_rect(e, Which::Target).center();
+            scene.drag(n, d);
+        }
+        if !replanned || scene.column_of(e).is_none() {
+            scene.drag_finished(n);
+        }
+        self.dirty_at = Some(ctx.input(|i| i.time));
+    }
+
+    fn set_rating(&mut self, ctx: &Context, e: usize, kind: RatingKind, r: Rating) {
+        let Some(ent) = self.scene.as_ref().and_then(|s| s.diagram.entities.get(e)) else { return };
+        let (id, name) = (ent.id.clone(), ent.display_name().to_owned());
+        let word = kind.word(r).map(str::to_owned);
+        let label = format!("{name}: {} {}", kind.key(), word.as_deref().unwrap_or("unknown"));
+        self.edit(ctx, &label, |text| {
+            crate::roadmap_edit::ticket_change(text, &id, |t| {
+                let slot = match kind {
+                    RatingKind::Value => &mut t.value,
+                    RatingKind::Complexity => &mut t.complexity,
+                    RatingKind::Debt => &mut t.debt,
+                };
+                *slot = word;
+            })
+        });
+    }
+
+    /// Saves the roadmap to a file the user picks (natively: then shows that file; in the
+    /// browser: a download).
+    fn save_as(&mut self, ctx: &Context) {
+        let Some(Source::View(side)) = &self.source else { return };
+        let text = match editor::current_text(side) {
+            Ok(t) => t,
+            Err(e) => {
+                self.status = format!("Cannot save: {e}");
+                return;
+            }
+        };
+        let name = side.label();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(p) = rfd::FileDialog::new().set_title("Save roadmap as").set_file_name(&name).save_file() else {
+                return;
+            };
+            let mut new = Side::File(p);
+            if let Err(e) = editor::write(&mut new, text) {
+                self.status = format!("Cannot save: {e}");
+                return;
+            }
+            if let Some(saved) = self.saved_layout() {
+                let _ = crate::persist::save(&new.layout_key(), &saved);
+            }
+            let (editor, cam) = (std::mem::take(&mut self.editor), self.cam);
+            let label = new.label();
+            self.load(ctx, Source::View(new));
+            (self.editor, self.cam, self.fit_pending) = (editor, cam, false);
+            self.status = format!("Saved as {label}");
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let (done, ctx) = (self.saved.clone(), ctx.clone());
+            wasm_bindgen_futures::spawn_local(async move {
+                let Some(file) = rfd::AsyncFileDialog::new().set_file_name(&name).save_file().await else {
+                    return;
+                };
+                if file.write(text.as_bytes()).await.is_ok() {
+                    done.store(true, std::sync::atomic::Ordering::Relaxed);
+                    ctx.request_repaint();
+                }
+            });
+        }
     }
 
     fn set_scene(
@@ -282,6 +717,11 @@ impl ErApp {
         saved: Option<&SavedLayout>,
     ) {
         let n = diagram.warnings.len();
+        // ER fields written on one line with their block's braces cannot be edited here.
+        self.er.shared = match (&self.source, diagram.is_roadmap()) {
+            (Some(Source::View(side)), false) => editor::current_text(side).map(|t| crate::er_edit::shared_fields(&t)).unwrap_or_default(),
+            _ => Default::default(),
+        };
         let scene = Scene::with_diff(diagram, marks, mode, saved, &EguiMeasure(ctx));
         let warnings = if n > 0 {
             format!(" · {n} warnings")
@@ -311,6 +751,17 @@ impl ErApp {
                 };
                 format!("{old} → {new} · {changes}{warnings}")
             }
+            _ if scene.is_roadmap() => {
+                let rm = scene.diagram.roadmap.as_ref().expect("a roadmap");
+                let issues = scene.analysis.flags.len();
+                format!(
+                    "{} tickets · {} epics · {} milestones · {issues} issue{}{warnings}",
+                    scene.diagram.entities.len(),
+                    scene.grouping.groups.len(),
+                    rm.milestones.len(),
+                    if issues == 1 { "" } else { "s" },
+                )
+            }
             _ => format!(
                 "{} entities · {} relationships · {} groups{warnings}",
                 scene.diagram.entities.len(),
@@ -319,6 +770,16 @@ impl ErApp {
             ),
         };
         self.scene = Some(scene);
+    }
+
+    /// The selected milestone's name.
+    fn milestone_name(&self) -> Option<String> {
+        let rm = self.scene.as_ref()?.diagram.roadmap.as_ref()?;
+        rm.milestones.get(self.milestone?).cloned()
+    }
+
+    fn is_roadmap(&self) -> bool {
+        self.scene.as_ref().is_some_and(Scene::is_roadmap)
     }
 
     /// Labels of the two sides of the diff shown.
@@ -337,11 +798,26 @@ impl ErApp {
         let Ok((diagram, marks, _)) = source.read() else {
             return;
         };
-        let mut saved = scene.to_saved(self.camera_array());
-        saved.descriptions = self.desc_toggle;
-        saved.panels_hidden = self.panels_hidden;
-        saved.tags = self.tag_highlight.iter().cloned().collect();
+        let Some(mut saved) = self.saved_layout() else { return };
+        // A rename (one id gone, one new): the entity keeps its place and state.
+        let renamed = er::renamed(&scene.diagram, &diagram);
+        if let Some((old, new)) = &renamed
+            && let Some(node) = saved.entities.remove(old)
+        {
+            saved.entities.insert(new.clone(), node);
+        }
         let mode = scene.mode;
+        // Open dialogs and the selected milestone point at things by index: remember what they
+        // point at, to find it again in the reloaded diagram (or close the dialog).
+        let d = &scene.diagram;
+        let rm = d.roadmap.as_ref();
+        let milestone_at = |i: usize| rm.and_then(|r| r.milestones.get(i).cloned());
+        let edge_at = |ri: usize| {
+            d.relationships.get(ri).map(|r| (d.entities[r.a].id.clone(), d.entities[r.b].id.clone(), r.kind))
+        };
+        let label_target = self.label_editor.as_ref().and_then(|(ri, _)| edge_at(*ri));
+        let rename_target = self.milestone_editor.as_ref().and_then(|(i, _)| i.and_then(milestone_at));
+        let remove_target = self.confirm_remove.and_then(milestone_at);
         self.watched = source
             .live_paths()
             .into_iter()
@@ -351,10 +827,42 @@ impl ErApp {
             NodeRef::Entity(e) => Some(scene.diagram.entities[e].id.clone()),
             NodeRef::Group(_) => None,
         });
+        let selected_name = match (&renamed, selected_name) {
+            (Some((old, new)), Some(s)) if *old == s => Some(new.clone()),
+            (_, s) => s,
+        };
         self.set_scene(ctx, diagram, marks, mode, Some(&saved));
+        // Relationship indices may have changed.
+        self.selected_edge = None;
+        let (names, edge_index) = {
+            let d = &self.scene.as_ref().expect("just set").diagram;
+            let names = d.roadmap.as_ref().map(|r| r.milestones.clone()).unwrap_or_default();
+            let edge_index = |(a, b, kind): (String, String, RelKind)| {
+                d.relationships.iter().position(|r| r.kind == kind && d.entities[r.a].id == a && d.entities[r.b].id == b)
+            };
+            (names, label_target.and_then(edge_index))
+        };
+        let find = |name: Option<String>| name.and_then(|n| names.iter().position(|m| *m == n));
+        self.milestone = find(saved.milestone.clone());
+        match (&mut self.label_editor, edge_index) {
+            (Some((ri, _)), Some(now)) => *ri = now,
+            (Some(_), None) => self.label_editor = None,
+            _ => {}
+        }
+        if let Some((Some(i), _)) = &mut self.milestone_editor {
+            match find(rename_target) {
+                Some(now) => *i = now,
+                None => self.milestone_editor = None,
+            }
+        }
+        if self.confirm_remove.is_some() {
+            self.confirm_remove = find(remove_target);
+        }
         self.selected = selected_name
             .and_then(|id| self.scene.as_ref()?.diagram.entity_index(&id))
             .map(NodeRef::Entity);
+        let d = &self.scene.as_ref().expect("just set").diagram;
+        self.er.retarget(d, renamed.as_ref().map(|(o, n)| (o.as_str(), n.as_str())));
     }
 
     fn poll_file(&mut self, ctx: &Context, now: f64) {
@@ -381,11 +889,7 @@ impl ErApp {
             return;
         }
         self.dirty_at = None;
-        if let (Some(Source::View(side)), Some(scene)) = (&self.source, &self.scene) {
-            let mut saved = scene.to_saved(self.camera_array());
-            saved.descriptions = self.desc_toggle;
-            saved.panels_hidden = self.panels_hidden;
-            saved.tags = self.tag_highlight.iter().cloned().collect();
+        if let (Some(Source::View(side)), Some(saved)) = (&self.source, self.saved_layout()) {
             if let Err(e) = crate::persist::save(&side.layout_key(), &saved) {
                 self.status = format!("Cannot save layout: {e}");
             }
@@ -474,6 +978,17 @@ impl ErApp {
                 );
             }
             Action::LoadExample => return self.load(ctx, Source::View(Side::example())),
+            Action::LoadRoadmapExample => return self.load(ctx, Source::View(Side::roadmap_example())),
+            Action::SelectMilestone(m) => {
+                self.milestone = m;
+                self.mark_dirty(now);
+                return;
+            }
+            Action::ToggleFocusOpen => {
+                self.focus_open = !self.focus_open;
+                self.mark_dirty(now);
+                return;
+            }
             Action::OpenPalette => {
                 self.palette = match self.palette {
                     Some(_) => None,
@@ -554,6 +1069,104 @@ impl ErApp {
                 return;
             }
             Action::Reload => return self.reload(ctx),
+            Action::Undo => return self.undo_redo(ctx, false),
+            Action::Redo => return self.undo_redo(ctx, true),
+            Action::SaveAs => return self.save_as(ctx),
+            Action::SetPlan(n, plan) => {
+                self.set_plan(ctx, n, plan);
+                return;
+            }
+            Action::SetRating(e, kind, r) => return self.set_rating(ctx, e, kind, r),
+            Action::PlanSelected => {
+                match (self.milestone, self.selected) {
+                    (Some(m), Some(n)) => {
+                        self.set_plan(ctx, n, Plan::In(m));
+                    }
+                    _ => {
+                        self.status = "To plan with W: select a milestone in the left panel, then a ticket or epic".to_owned()
+                    }
+                }
+                return;
+            }
+            Action::DropTicket(n) => return self.drop_ticket(ctx, n),
+            Action::MilestoneEdit(i) => {
+                let name = i.and_then(|i| self.milestone_names().get(i).cloned()).unwrap_or_default();
+                self.milestone_editor = Some((i, name));
+                return;
+            }
+            Action::CommitMilestone => return self.commit_milestone(ctx),
+            Action::AddEdge(a, b, RelKind::Er) => return self.er_add_rel(ctx, a, b),
+            Action::AddEdge(a, b, kind) => return self.add_edge(ctx, a, b, kind),
+            Action::RemoveEdge(ri) if !self.is_roadmap() => {
+                if self.er_remove_rel(ctx, ri) {
+                    self.selected_edge = None;
+                }
+                return;
+            }
+            Action::EditEdgeLabel(ri) if !self.is_roadmap() => return self.er_edit_rel(ri),
+            a @ (Action::RenameEntity(_)
+            | Action::DeleteEntity(_)
+            | Action::AddEntity
+            | Action::EditDescription(_)
+            | Action::EditField(..)
+            | Action::DeleteField(..)
+            | Action::MoveField(..)) => {
+                if self.editable() && !self.is_roadmap() {
+                    self.er_open(ctx, a);
+                }
+                return;
+            }
+            Action::SelectEdge(ri) => {
+                self.selected_edge = ri;
+                if ri.is_some() {
+                    self.selected = None;
+                }
+                return;
+            }
+            Action::RemoveEdge(ri) => {
+                if let Some((at, a, b, kind)) = self.edge_info(ri)
+                    && self.edit(ctx, &format!("removed {}", edge_words(&a, &b, kind)), |t| crate::roadmap_edit::remove_edge(t, at, &a, &b, kind))
+                {
+                    self.selected_edge = None;
+                }
+                return;
+            }
+            Action::EditEdgeLabel(ri) => {
+                if let Some(rel) = self.scene.as_ref().and_then(|s| s.diagram.relationships.get(ri)) {
+                    self.label_editor = Some((ri, rel.label.clone()));
+                }
+                return;
+            }
+            Action::CommitEdgeLabel => {
+                let Some((ri, label)) = self.label_editor.clone() else { return };
+                let Some((at, a, b, kind)) = self.edge_info(ri) else { return };
+                let label = label.trim().to_owned();
+                if self.edit(ctx, &format!("label changed: {}", edge_words(&a, &b, kind)), |t| crate::roadmap_edit::set_edge_label(t, at, &a, &b, kind, &label)) {
+                    self.label_editor = None;
+                }
+                return;
+            }
+            Action::MoveMilestone(i, up) => {
+                if let Some(name) = self.milestone_names().get(i).cloned() {
+                    let dir = if up { "earlier" } else { "later" };
+                    self.edit(ctx, &format!("moved milestone {name} {dir}"), |t| crate::roadmap_edit::move_milestone(t, &name, up));
+                }
+                return;
+            }
+            Action::RemoveMilestone(i) => {
+                if self.planned_in(i) > 0 {
+                    self.confirm_remove = Some(i);
+                } else {
+                    self.remove_milestone(ctx, i);
+                }
+                return;
+            }
+            Action::ConfirmRemoveMilestone => {
+                if let Some(i) = self.confirm_remove.take() {
+                    self.remove_milestone(ctx, i);
+                }
+                return;
+            }
             _ => {}
         }
         let Some(scene) = &mut self.scene else { return };
@@ -756,9 +1369,36 @@ impl ErApp {
             | Action::CompareFile
             | Action::Paste
             | Action::ShowAbout
+            | Action::SelectMilestone(_)
+            | Action::ToggleFocusOpen
+            | Action::LoadRoadmapExample
             | Action::OpenGithub
             | Action::OpenPasted
-            | Action::ExitDiff => unreachable!(),
+            | Action::Undo
+            | Action::Redo
+            | Action::SaveAs
+            | Action::SetPlan(..)
+            | Action::SetRating(..)
+            | Action::PlanSelected
+            | Action::DropTicket(_)
+            | Action::MilestoneEdit(_)
+            | Action::CommitMilestone
+            | Action::MoveMilestone(..)
+            | Action::RemoveMilestone(_)
+            | Action::ConfirmRemoveMilestone
+            | Action::AddEdge(..)
+            | Action::SelectEdge(_)
+            | Action::RemoveEdge(_)
+            | Action::EditEdgeLabel(_)
+            | Action::CommitEdgeLabel
+            | Action::ExitDiff
+            | Action::RenameEntity(_)
+            | Action::DeleteEntity(_)
+            | Action::AddEntity
+            | Action::EditDescription(_)
+            | Action::EditField(..)
+            | Action::DeleteField(..)
+            | Action::MoveField(..) => unreachable!(),
         }
     }
 
@@ -833,6 +1473,9 @@ impl ErApp {
             descriptions: self.desc_toggle,
             panels_hidden: self.panels_hidden,
             mode: self.scene.as_ref().map(|s| s.mode),
+            roadmap: self.is_roadmap(),
+            editable: self.editable(),
+            focus_open: self.focus_open,
         };
         if let Some(menu) = &mut self.native_menu {
             menu.sync(state);
@@ -863,6 +1506,7 @@ impl ErApp {
             ));
             v.push(Item::command("Paste diagram…", None, Action::Paste));
             v.push(Item::command("Load example", None, Action::LoadExample));
+            v.push(Item::command("Load roadmap example", None, Action::LoadRoadmapExample));
             v.push(Item::command("About ER Nuance", None, Action::ShowAbout));
             v.push(Item::command(
                 "Open GitHub repository",
@@ -968,13 +1612,33 @@ impl ErApp {
                 Action::FocusSearch,
             ),
         ]);
-        for m in GroupingMode::ALL {
-            v.push(Item::flag(
-                format!("Grouping: {}", m.label()),
-                scene.mode == m,
-                None,
-                Action::Mode(m),
-            ));
+        if matches!(self.source, Some(Source::View(_))) {
+            if !scene.is_roadmap() {
+                v.push(Item::command("Add entity…", None, Action::AddEntity));
+            }
+            v.push(Item::command("Undo", sc(Modifiers::COMMAND, Key::Z), Action::Undo));
+            v.push(Item::command("Redo", sc(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z), Action::Redo));
+            v.push(Item::command("Save as…", sc(Modifiers::COMMAND, Key::S), Action::SaveAs));
+        }
+        if scene.is_roadmap() {
+            v.push(Item::flag("Focus: open tickets", self.focus_open, sc(none, Key::O), Action::ToggleFocusOpen));
+            v.push(Item::command("Next issue", sc(none, Key::N), Action::NextChange(true)));
+            v.push(Item::command("Previous issue", sc(Modifiers::SHIFT, Key::N), Action::NextChange(false)));
+            if let Some(rm) = &scene.diagram.roadmap {
+                for (i, m) in rm.milestones.iter().enumerate() {
+                    let target = if self.milestone == Some(i) { None } else { Some(i) };
+                    v.push(Item { needs_query: true, ..Item::flag(format!("Milestone: {m}"), self.milestone == Some(i), None, Action::SelectMilestone(target)) });
+                }
+            }
+        } else {
+            for m in GroupingMode::ALL {
+                v.push(Item::flag(
+                    format!("Grouping: {}", m.label()),
+                    scene.mode == m,
+                    None,
+                    Action::Mode(m),
+                ));
+            }
         }
         for (t, tag) in scene.diagram.tags.iter().enumerate() {
             v.push(Item {
@@ -1008,7 +1672,7 @@ impl ErApp {
             ));
             v.push(Item::command("Exit diff", None, Action::ExitDiff));
         }
-        if self.source.is_some() {
+        if self.source.is_some() && !scene.is_roadmap() {
             if self.current_git_file().is_some() {
                 v.push(Item::command(
                     "Compare with HEAD",
@@ -1031,6 +1695,7 @@ impl ErApp {
             Item::command("Open file…", sc(Modifiers::COMMAND, Key::O), Action::Open),
             Item::command("Paste diagram…", None, Action::Paste),
             Item::command("Load example", None, Action::LoadExample),
+            Item::command("Load roadmap example", None, Action::LoadRoadmapExample),
             Item::command("Keyboard shortcuts", sc(none, Key::F1), Action::ShowHelp),
             Item::command("About ER Nuance", None, Action::ShowAbout),
             Item::command("Open GitHub repository", None, Action::OpenGithub),
@@ -1111,8 +1776,14 @@ impl ErApp {
         let typing = ctx.egui_wants_keyboard_input();
         let sel = self.selected;
         let native_menu = self.has_native_menu();
+        let editable = self.editable();
+        let roadmap = self.is_roadmap();
+        let selected_edge = self.selected_edge;
         ctx.input_mut(|i| {
             let mut key = |m: Modifiers, k: Key| i.consume_key(m, k);
+            if editable && !native_menu && key(Modifiers::COMMAND, Key::S) {
+                actions.push(Action::SaveAs);
+            }
             // With a native menu bar these are its key equivalents, handled there.
             if !native_menu {
                 for (k, a) in [
@@ -1129,6 +1800,15 @@ impl ErApp {
             // The palette handles its own keys while open.
             if typing || self.palette.is_some() {
                 return;
+            }
+            // Before plain Z (center): the shifted one first, as Shift is matched loosely.
+            if editable {
+                if key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || key(Modifiers::CTRL, Key::Y) {
+                    actions.push(Action::Redo);
+                }
+                if key(Modifiers::COMMAND, Key::Z) {
+                    actions.push(Action::Undo);
+                }
             }
             if key(Modifiers::NONE, Key::Slash) {
                 self.focus_search = true;
@@ -1173,6 +1853,12 @@ impl ErApp {
             if key(Modifiers::NONE, Key::Minus) {
                 actions.push(Action::ZoomBy(0.8));
             }
+            if key(Modifiers::NONE, Key::O) {
+                actions.push(Action::ToggleFocusOpen);
+            }
+            if editable && roadmap && key(Modifiers::NONE, Key::W) {
+                actions.push(Action::PlanSelected);
+            }
             if key(Modifiers::NONE, Key::P) {
                 actions.push(Action::TogglePanels);
             }
@@ -1187,6 +1873,14 @@ impl ErApp {
             }
             if key(Modifiers::NONE, Key::N) {
                 actions.push(Action::NextChange(true));
+            }
+            if let Some(ri) = selected_edge.filter(|_| sel.is_none()) {
+                if editable && (key(Modifiers::NONE, Key::Delete) || key(Modifiers::NONE, Key::Backspace)) {
+                    actions.push(Action::RemoveEdge(ri));
+                }
+                if key(Modifiers::NONE, Key::Escape) {
+                    actions.push(Action::SelectEdge(None));
+                }
             }
             if key(Modifiers::NONE, Key::Escape) {
                 actions.push(Action::Up);
@@ -1230,6 +1924,7 @@ impl ErApp {
             }
         }
         self.canvas = rect;
+        let editable = self.editable();
         if self.fit_pending && self.scene.is_some() {
             self.fit_pending = false;
             self.fit(false);
@@ -1257,7 +1952,18 @@ impl ErApp {
         if resp.drag_started() {
             let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or_default();
             let target = scene.hit_test(self.cam.to_world(rect, origin));
+            let (shift, alt) = ui.input(|i| (i.modifiers.shift, i.modifiers.alt));
             self.drag = match target {
+                Some(Hit { node: NodeRef::Entity(from), .. })
+                    if editable && resp.dragged_by(PointerButton::Primary) && (shift || (alt && scene.is_roadmap())) =>
+                {
+                    let kind = match (scene.is_roadmap(), alt) {
+                        (false, _) => RelKind::Er,
+                        (true, true) => RelKind::Conflict,
+                        (true, false) => RelKind::Dependency,
+                    };
+                    Some(Drag::Link { from, kind })
+                }
                 Some(h) if resp.dragged_by(PointerButton::Primary) => {
                     self.selected = Some(h.node);
                     Some(Drag::Node(h.node))
@@ -1273,25 +1979,54 @@ impl ErApp {
                     self.cam.offset += d;
                 }
                 Some(Drag::Node(n)) => scene.drag(n, d / self.cam.zoom),
-                None => {}
+                Some(Drag::Link { .. }) | None => {}
             }
         }
         if resp.drag_stopped() {
+            if let Some(Drag::Link { from, kind }) = self.drag {
+                match hit.map(|h| h.node) {
+                    Some(NodeRef::Entity(to)) => actions.push(Action::AddEdge(from, to, kind)),
+                    _ if kind == RelKind::Er => self.status = "Drop on an entity to connect them".to_owned(),
+                    _ => self.status = "Drop on another ticket to connect them".to_owned(),
+                }
+            }
             if let Some(Drag::Node(n)) = self.drag {
-                scene.drag_finished(n);
+                if scene.is_roadmap() {
+                    actions.push(Action::DropTicket(n));
+                } else {
+                    scene.drag_finished(n);
+                }
                 self.dirty_at = Some(now);
             }
             self.drag = None;
         }
+        // Roadmaps, and ER diagrams that can be edited: a click on a single (not bundled) edge
+        // selects it.
+        let edge_rel = match (hit, self.hovered_edge) {
+            (None, Some(i)) if scene.is_roadmap() || editable => {
+                let edges = scene.visible_edges();
+                edges.get(i).filter(|e| e.rels.len() == 1).map(|e| e.rels[0])
+            }
+            _ => None,
+        };
         if resp.clicked() {
-            actions.push(Action::Select(hit.map(|h| h.node)));
+            match edge_rel {
+                Some(ri) => actions.push(Action::SelectEdge(Some(ri))),
+                None => {
+                    actions.push(Action::SelectEdge(None));
+                    actions.push(Action::Select(hit.map(|h| h.node)));
+                }
+            }
         }
-        if resp.double_clicked()
-            && let Some(h) = hit
-        {
-            actions.push(Action::Toggle(h.node));
+        if resp.double_clicked() {
+            match (hit, edge_rel) {
+                (Some(h), _) => actions.push(Action::Toggle(h.node)),
+                (None, Some(ri)) if editable => actions.push(Action::EditEdgeLabel(ri)),
+                _ => {}
+            }
         }
         if resp.secondary_clicked() {
+            self.context_edge = edge_rel.filter(|_| editable && !scene.is_roadmap());
             self.context_node = hit.map(|h| h.node);
             if self.context_node.is_some() {
                 self.selected = self.context_node;
@@ -1333,15 +2068,28 @@ impl ErApp {
             search,
             hovered_edge,
             tags,
+            milestone: self.milestone,
+            focus_open: self.focus_open,
+            selected_edge: self.selected_edge,
+            link: match self.drag {
+                Some(Drag::Link { from, kind }) => {
+                    let start = self.cam.rect_to_screen(rect, scene.entity_rect(from, Which::Shown)).center();
+                    pointer.map(|p| (start, p, kind))
+                }
+                _ => None,
+            },
         };
+        let late = std::cell::RefCell::new(Vec::new());
         let c = Canvas {
             painter: &painter,
             rect,
             cam: self.cam,
             pal: &pal,
             hl: &hl,
+            late: &late,
         };
         c.background();
+        c.timeline(scene);
         let order = scene.paint_order();
         for &n in &order {
             if let NodeRef::Group(g) = n
@@ -1358,6 +2106,8 @@ impl ErApp {
                 NodeRef::Group(_) => {}
             }
         }
+        c.paint_late();
+        c.rubber_line();
 
         // Hover: edges take precedence over the frame of an expanded group, not over boxes.
         let over_box =
@@ -1403,7 +2153,81 @@ impl ErApp {
         }
 
         let ctx_node = self.context_node;
-        resp.context_menu(|ui| match ctx_node {
+        let milestones: Vec<String> = match (&scene.diagram.roadmap, editable) {
+            (Some(rm), true) => rm.milestones.clone(),
+            _ => Vec::new(),
+        };
+        let ctx_edge = self.context_edge;
+        resp.context_menu(|ui| {
+            if let Some(n) = ctx_node
+                && editable
+            {
+                if scene.is_roadmap() {
+                    plan_menu(ui, n, &milestones, actions);
+                } else {
+                    er_entity_menu(ui, n, actions);
+                }
+                ui.separator();
+            }
+            if let (None, Some(ri)) = (ctx_node, ctx_edge) {
+                if ui.button("Edit relationship…").clicked() {
+                    actions.push(Action::EditEdgeLabel(ri));
+                }
+                if ui.button("Delete relationship  (Delete)").clicked() {
+                    actions.push(Action::RemoveEdge(ri));
+                }
+                return;
+            }
+            context_items(ui, scene, ctx_node, actions)
+        });
+    }
+}
+
+/// ER diagrams: Rename…, Edit description…, Add field…, Delete… for an entity.
+fn er_entity_menu(ui: &mut egui::Ui, n: NodeRef, actions: &mut Vec<Action>) {
+    let NodeRef::Entity(e) = n else { return };
+    for (label, a) in [
+        ("Rename…", Action::RenameEntity(e)),
+        ("Edit description…", Action::EditDescription(e)),
+        ("Add field…", Action::EditField(e, None)),
+        ("Delete…", Action::DeleteEntity(e)),
+    ] {
+        if ui.button(label).clicked() {
+            actions.push(a);
+        }
+    }
+}
+
+/// "dependency a → b" / "conflict a — b", for status lines.
+fn edge_words(a: &str, b: &str, kind: RelKind) -> String {
+    match kind {
+        RelKind::Conflict => format!("conflict {a} — {b}"),
+        _ => format!("dependency {a} → {b}"),
+    }
+}
+
+/// Roadmaps: "Will do in ▸", "Won't do", "Undecided" for a ticket or an epic.
+fn plan_menu(ui: &mut egui::Ui, n: NodeRef, milestones: &[String], actions: &mut Vec<Action>) {
+    ui.menu_button("Will do in", |ui| {
+        if milestones.is_empty() {
+            ui.label(RichText::new("No milestones yet").weak());
+        }
+        for (i, m) in milestones.iter().enumerate() {
+            if ui.button(m).clicked() {
+                actions.push(Action::SetPlan(n, Plan::In(i)));
+            }
+        }
+    });
+    if ui.button("Won't do").clicked() {
+        actions.push(Action::SetPlan(n, Plan::WontDo));
+    }
+    if ui.button("Undecided").clicked() {
+        actions.push(Action::SetPlan(n, Plan::Undecided));
+    }
+}
+
+fn context_items(ui: &mut egui::Ui, scene: &Scene, ctx_node: Option<NodeRef>, actions: &mut Vec<Action>) {
+    match ctx_node {
             Some(n @ NodeRef::Group(g)) => {
                 let open = scene.grps[g].expanded;
                 if ui
@@ -1453,9 +2277,10 @@ impl ErApp {
                     actions.push(Action::Relayout);
                 }
             }
-        });
     }
+}
 
+impl ErApp {
     fn sidebar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let resp = ui.add(
             egui::TextEdit::singleline(&mut self.search)
@@ -1499,6 +2324,24 @@ impl ErApp {
                         .show(ui, |ui| {
                             changes_list(ui, scene, d, self.selected, actions);
                         });
+                });
+            ui.add_space(4.0);
+        }
+
+        // Roadmaps: milestones and issues get their own part on top, like diff changes.
+        if let Some(rm) = &scene.diagram.roadmap {
+            let rows = rm.milestones.len() + scene.analysis.flags.len() + 5;
+            let row_h = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+            let avail = ui.available_height();
+            egui::Panel::top("roadmap-panel")
+                .resizable(true)
+                .frame(egui::Frame::NONE)
+                .default_size((rows as f32 * row_h + 12.0).min(avail * 0.45))
+                .size_range(row_h * 3.0..=(avail * 0.85).max(row_h * 3.0))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("roadmap").auto_shrink(false).show(ui, |ui| {
+                        roadmap_panel(ui, scene, self.milestone, self.editable(), actions);
+                    });
                 });
             ui.add_space(4.0);
         }
@@ -1610,12 +2453,18 @@ impl ErApp {
             );
             return;
         };
+        let er_edit = self.editable() && !scene.is_roadmap();
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| match sel {
                 NodeRef::Entity(e) => {
                     let ent = &scene.diagram.entities[e];
-                    ui.heading(status_text(ui, ent.display_name(), scene.entity_status(e)));
+                    ui.horizontal(|ui| {
+                        ui.heading(status_text(ui, ent.display_name(), scene.entity_status(e)));
+                        if er_edit && ui.small_button("Aa").on_hover_text("Rename").clicked() {
+                            actions.push(Action::RenameEntity(e));
+                        }
+                    });
                     if let Some(d) = &scene.diff {
                         let ed = &d.entities[e];
                         match ed.status {
@@ -1656,6 +2505,19 @@ impl ErApp {
                         ui.label(description_job(ui, d, ui.available_width()));
                         ui.add_space(4.0);
                     }
+                    if er_edit {
+                        let label = if ent.description.is_some() || !ent.tags.is_empty() {
+                            "Aa  Edit description"
+                        } else {
+                            "+ Add description"
+                        };
+                        if ui.small_button(label).clicked() {
+                            actions.push(Action::EditDescription(e));
+                        }
+                    }
+                    if scene.is_roadmap() {
+                        return ticket_details(ui, scene, e, self.editable(), actions);
+                    }
                     if let Some(g) = scene.group_of(e)
                         && ui
                             .link(format!("group: {}", scene.grouping.groups[g].name))
@@ -1676,9 +2538,10 @@ impl ErApp {
                     ui.separator();
                     ui.label(RichText::new(format!("Fields ({})", ent.attributes.len())).strong());
                     let attr_diffs = scene.diff.as_ref().map(|d| &d.entities[e].attrs);
+                    let n_fields = ent.attributes.len();
                     egui::Grid::new("fields")
                         .striped(true)
-                        .num_columns(3)
+                        .num_columns(if er_edit { 4 } else { 3 })
                         .show(ui, |ui| {
                             for (i, a) in ent.attributes.iter().enumerate() {
                                 let ad = attr_diffs.map(|d| &d[i]);
@@ -1701,9 +2564,35 @@ impl ErApp {
                                     };
                                 }
                                 ui.label(RichText::new(diff::type_text(a, ad)).monospace().weak());
+                                if er_edit {
+                                    ui.horizontal(|ui| {
+                                        if self.er.shared.contains(&(ent.id.clone(), i)) {
+                                            ui.label(RichText::new("—").weak()).on_hover_text(
+                                                "Written on one line with its block's braces; edit it in the file",
+                                            );
+                                            return;
+                                        }
+                                        // Disabled rather than hidden, so the buttons line up.
+                                        if ui.add_enabled(i > 0, egui::Button::new("↑").small()).on_hover_text("Move up").clicked() {
+                                            actions.push(Action::MoveField(e, i, true));
+                                        }
+                                        if ui.add_enabled(i + 1 < n_fields, egui::Button::new("↓").small()).on_hover_text("Move down").clicked() {
+                                            actions.push(Action::MoveField(e, i, false));
+                                        }
+                                        if ui.small_button("Aa").on_hover_text("Edit").clicked() {
+                                            actions.push(Action::EditField(e, Some(i)));
+                                        }
+                                        if ui.small_button("×").on_hover_text("Delete").clicked() {
+                                            actions.push(Action::DeleteField(e, i));
+                                        }
+                                    });
+                                }
                                 ui.end_row();
                             }
                         });
+                    if er_edit && ui.small_button("+ Add field").clicked() {
+                        actions.push(Action::EditField(e, None));
+                    }
                     ui.separator();
                     let rels: Vec<usize> = scene.diagram.relationships_of(e).collect();
                     ui.label(RichText::new(format!("Relationships ({})", rels.len())).strong());
@@ -1733,12 +2622,34 @@ impl ErApp {
                             if !r.label.is_empty() {
                                 ui.label(RichText::new(&r.label).italics());
                             }
+                            if er_edit {
+                                if ui.small_button("Aa").on_hover_text("Edit").clicked() {
+                                    actions.push(Action::EditEdgeLabel(ri));
+                                }
+                                if ui.small_button("×").on_hover_text("Delete").clicked() {
+                                    actions.push(Action::RemoveEdge(ri));
+                                }
+                            }
                         });
+                    }
+                    if er_edit {
+                        ui.label(RichText::new("Shift-drag from this entity to another to add a relationship.").weak().small());
+                        ui.separator();
+                        if ui.button("Delete entity…").clicked() {
+                            actions.push(Action::DeleteEntity(e));
+                        }
                     }
                 }
                 NodeRef::Group(g) => {
                     let group = &scene.grouping.groups[g];
                     ui.heading(&group.name);
+                    if let Some(risks) = scene.diagram.roadmap.as_ref().and_then(|rm| rm.epic_risks.get(&group.name)) {
+                        ui.label(RichText::new("Risks").strong());
+                        for r in risks {
+                            ui.label(format!("•  {r}"));
+                        }
+                        ui.separator();
+                    }
                     ui.horizontal(|ui| {
                         if ui
                             .button(if scene.grps[g].expanded {
@@ -1799,8 +2710,30 @@ impl ErApp {
                 if ui.button("Load example").clicked() {
                     actions.push(Action::LoadExample);
                 }
+                if ui.button("Load roadmap example").clicked() {
+                    actions.push(Action::LoadRoadmapExample);
+                }
             });
-            ui.menu_button("Compare", |ui| {
+            let roadmap = self.is_roadmap();
+            if self.editable() {
+                ui.menu_button("Edit", |ui| {
+                    let (can_undo, can_redo) = (!self.editor.undo.is_empty(), !self.editor.redo.is_empty());
+                    let mut items = vec![
+                        ("Undo  (⌘Z / Ctrl+Z)", can_undo, Action::Undo),
+                        ("Redo  (⌘⇧Z / Ctrl+Y)", can_redo, Action::Redo),
+                        ("Save as…  (⌘S / Ctrl+S)", true, Action::SaveAs),
+                    ];
+                    if !roadmap {
+                        items.push(("Add entity…", true, Action::AddEntity));
+                    }
+                    for (label, enabled, a) in items {
+                        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                            actions.push(a);
+                        }
+                    }
+                });
+            }
+            if !roadmap { ui.menu_button("Compare", |ui| {
                 let has_file = self.source.is_some();
                 let has_git = self.git.is_some();
                 let in_diff = self.in_diff();
@@ -1820,7 +2753,7 @@ impl ErApp {
                         actions.push(a);
                     }
                 }
-            });
+            }); }
             ui.menu_button("View", |ui| {
                 if ui.button("Command palette  (⌘K / Ctrl+K)").clicked() {
                     self.palette = Some(CommandPalette::new());
@@ -1830,6 +2763,12 @@ impl ErApp {
                 let mut fields = self.scene.as_ref().is_none_or(|s| s.fields_visible);
                 if ui.checkbox(&mut fields, "Show fields  (Shift+F)").clicked() {
                     actions.push(Action::ToggleFieldsVisible);
+                }
+                if roadmap {
+                    let mut focus = self.focus_open;
+                    if ui.checkbox(&mut focus, "Focus: open tickets  (O)").clicked() {
+                        actions.push(Action::ToggleFocusOpen);
+                    }
                 }
                 let mut hidden = self.panels_hidden;
                 if ui.checkbox(&mut hidden, "Hide panels  (P)").clicked() {
@@ -1868,14 +2807,14 @@ impl ErApp {
                     .weak(),
                 );
             });
-            ui.menu_button("Grouping", |ui| {
+            if !roadmap { ui.menu_button("Grouping", |ui| {
                 let current = self.scene.as_ref().map(|s| s.mode);
                 for m in GroupingMode::ALL {
                     if ui.radio(current == Some(m), m.label()).clicked() {
                         actions.push(Action::Mode(m));
                     }
                 }
-            });
+            }); }
             ui.menu_button("Help", |ui| {
                 for (label, a) in [
                     ("Keyboard shortcuts  (?)", Action::ShowHelp),
@@ -1929,6 +2868,9 @@ impl ErApp {
             if ui.button("Load example").clicked() {
                 actions.push(Action::LoadExample);
             }
+            if ui.button("Load roadmap example").clicked() {
+                actions.push(Action::LoadRoadmapExample);
+            }
             if WEB {
                 ui.add_space(8.0);
                 ui.label(RichText::new("Files are read in your browser and never uploaded.").weak());
@@ -1955,6 +2897,11 @@ impl eframe::App for ErApp {
         }
         for picked in self.picker.take() {
             self.handle_picked(&ctx, picked);
+        }
+        if self.saved.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            self.unsaved = false;
+            self.status = "Saved (downloaded)".to_owned();
+            self.show_title(&ctx);
         }
         self.poll_file(&ctx, now);
 
@@ -2054,6 +3001,9 @@ impl eframe::App for ErApp {
             }
         }
 
+        self.milestone_windows(&ctx, now);
+        self.er_windows(&ctx);
+
         if self.show_help {
             let mut open = true;
             egui::Window::new("Shortcuts")
@@ -2092,6 +3042,18 @@ impl eframe::App for ErApp {
 /// Entities to visit with N / Shift+N: changed entities, and one end of each changed
 /// relationship between unchanged entities, in list order.
 fn change_targets(scene: &Scene) -> Vec<usize> {
+    if scene.is_roadmap() {
+        // Roadmaps: the tickets with issues — the dependent of a dependency, the first end of a conflict.
+        let mut v: Vec<usize> = Vec::new();
+        for f in &scene.analysis.flags {
+            let r = &scene.diagram.relationships[f.rel];
+            let e = if r.kind == crate::model::RelKind::Dependency { r.b } else { r.a };
+            if !v.contains(&e) {
+                v.push(e);
+            }
+        }
+        return v;
+    }
     let Some(d) = &scene.diff else {
         return Vec::new();
     };
@@ -2131,6 +3093,179 @@ fn matches(scene: &Scene, e: usize, query: &str) -> bool {
 }
 
 /// Diff mode: every change, entities first; clicking one reveals it.
+/// Roadmaps: milestones (click to select; lights what is planned up to it), then issues.
+/// Roadmaps: a ticket's plan, ratings, risks and links.
+fn ticket_details(ui: &mut egui::Ui, scene: &Scene, e: usize, editable: bool, actions: &mut Vec<Action>) {
+    use crate::model::RelKind;
+    use crate::roadmap::Plan;
+    let Some(rm) = &scene.diagram.roadmap else { return };
+    let t = &rm.tickets[e];
+    let plan = match t.plan {
+        Plan::Undecided => "undecided".to_owned(),
+        Plan::In(m) => format!("will do in {}", rm.milestones[m]),
+        Plan::WontDo => "won't do".to_owned(),
+    };
+    if editable {
+        ui.label(t.ty.name());
+        ui.horizontal_wrapped(|ui| {
+            let mut choice = |ui: &mut egui::Ui, p: Plan, text: &str| {
+                if ui.selectable_label(t.plan == p, text).clicked() && t.plan != p {
+                    actions.push(Action::SetPlan(NodeRef::Entity(e), p));
+                }
+            };
+            choice(ui, Plan::Undecided, "Undecided");
+            for (i, m) in rm.milestones.iter().enumerate() {
+                choice(ui, Plan::In(i), m);
+            }
+            choice(ui, Plan::WontDo, "Won't do");
+        });
+    } else {
+        ui.label(format!("{} · {plan}", t.ty.name()));
+    }
+    if let Some(cause) = scene.analysis.muted.get(e).copied().flatten()
+        && cause != e
+    {
+        ui.label(RichText::new(format!("muted: needs {}, which won't be done", scene.diagram.entities[cause].display_name())).color(ui.visuals().warn_fg_color));
+    }
+    if let Some(g) = scene.group_of(e)
+        && ui.link(format!("epic: {}", scene.grouping.groups[g].name)).clicked()
+    {
+        actions.push(Action::Center(NodeRef::Group(g)));
+    }
+    ui.separator();
+    egui::Grid::new("ratings").num_columns(2).show(ui, |ui| {
+        let word = |r: crate::roadmap::Rating, low: &str, high: &str| match r {
+            crate::roadmap::Rating::Unknown => "unknown".to_owned(),
+            crate::roadmap::Rating::Low => low.to_owned(),
+            crate::roadmap::Rating::High => high.to_owned(),
+        };
+        use crate::roadmap::{Rating, RatingKind};
+        for (label, kind, r, low, high) in [
+            ("Value for customer", RatingKind::Value, t.value, "low", "high"),
+            ("Build complexity", RatingKind::Complexity, t.complexity, "low", "high"),
+            ("Technical debt", RatingKind::Debt, t.debt, "lower", "higher"),
+        ] {
+            ui.label(label);
+            if editable {
+                ui.horizontal(|ui| {
+                    for (choice, text) in [(Rating::Unknown, "?"), (Rating::Low, low), (Rating::High, high)] {
+                        let resp = ui.selectable_label(r == choice, text);
+                        let resp = if choice == Rating::Unknown { resp.on_hover_text("unknown") } else { resp };
+                        if resp.clicked() && r != choice {
+                            actions.push(Action::SetRating(e, kind, choice));
+                        }
+                    }
+                });
+            } else {
+                ui.label(format!("{}  {}", r.mark(), word(r, low, high)));
+            }
+            ui.end_row();
+        }
+    });
+    if !t.risks.is_empty() {
+        ui.separator();
+        ui.label(RichText::new("Risks").strong());
+        for r in &t.risks {
+            ui.label(format!("•  {r}"));
+        }
+    }
+    ui.separator();
+    let name = |i: usize| scene.diagram.entities[i].display_name();
+    let mut section = |ui: &mut egui::Ui, title: &str, others: Vec<(usize, &str)>| {
+        if others.is_empty() {
+            return;
+        }
+        ui.label(RichText::new(title).strong());
+        for (o, label) in others {
+            ui.horizontal_wrapped(|ui| {
+                if ui.link(name(o)).clicked() {
+                    actions.push(Action::Reveal(o));
+                }
+                if !label.is_empty() {
+                    ui.label(RichText::new(label).italics().weak());
+                }
+            });
+        }
+    };
+    let rels = &scene.diagram.relationships;
+    section(ui, "Depends on", rels.iter().filter(|r| r.kind == RelKind::Dependency && r.b == e).map(|r| (r.a, r.label.as_str())).collect());
+    section(ui, "Needed by", rels.iter().filter(|r| r.kind == RelKind::Dependency && r.a == e).map(|r| (r.b, r.label.as_str())).collect());
+    section(
+        ui,
+        "Conflicts with",
+        rels.iter()
+            .filter(|r| r.kind == RelKind::Conflict && (r.a == e || r.b == e))
+            .map(|r| (if r.a == e { r.b } else { r.a }, r.label.as_str()))
+            .collect(),
+    );
+}
+
+fn roadmap_panel(ui: &mut egui::Ui, scene: &Scene, selected: Option<usize>, editable: bool, actions: &mut Vec<Action>) {
+    use crate::roadmap::{FlagKind, Plan};
+    let Some(rm) = &scene.diagram.roadmap else { return };
+    let count = |p: &dyn Fn(Plan) -> bool| rm.tickets.iter().filter(|t| p(t.plan)).count();
+    ui.label(RichText::new("Milestones").strong());
+    for (i, m) in rm.milestones.iter().enumerate() {
+        let n = count(&|p| p == Plan::In(i));
+        let on = selected == Some(i);
+        let text = format!("{}  {m}   {n}", if on { "●" } else { "○" });
+        ui.horizontal(|ui| {
+            let hint = if editable { "lights everything planned up to and including it · double-click to rename" } else { "lights everything planned up to and including it" };
+            let resp = ui.selectable_label(on, text).on_hover_text(hint);
+            if resp.clicked() {
+                actions.push(Action::SelectMilestone(if on { None } else { Some(i) }));
+            }
+            if !editable {
+                return;
+            }
+            if resp.double_clicked() {
+                actions.push(Action::MilestoneEdit(Some(i)));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let last = i + 1 == rm.milestones.len();
+                if ui.small_button("×").on_hover_text("remove").clicked() {
+                    actions.push(Action::RemoveMilestone(i));
+                }
+                if ui.add_enabled(!last, egui::Button::new("↓").small()).on_hover_text("later").clicked() {
+                    actions.push(Action::MoveMilestone(i, false));
+                }
+                if ui.add_enabled(i > 0, egui::Button::new("↑").small()).on_hover_text("earlier").clicked() {
+                    actions.push(Action::MoveMilestone(i, true));
+                }
+                if ui.small_button("Aa").on_hover_text("rename").clicked() {
+                    actions.push(Action::MilestoneEdit(Some(i)));
+                }
+            });
+        });
+    }
+    if rm.milestones.is_empty() && !editable {
+        ui.label(RichText::new("No milestones yet (`%% milestone v1.0` lines).").weak());
+    }
+    if editable && ui.small_button("+ Add milestone").clicked() {
+        actions.push(Action::MilestoneEdit(None));
+    }
+    ui.label(RichText::new(format!("Unplanned {}  ·  Won't do {}", count(&|p| p == Plan::Undecided), count(&|p| p == Plan::WontDo))).weak());
+    ui.add_space(4.0);
+    let flags = &scene.analysis.flags;
+    ui.label(RichText::new(format!("Issues ({})  —  N / Shift+N", flags.len())).strong());
+    if flags.is_empty() {
+        ui.label(RichText::new("No issues.").weak());
+    }
+    let pal = Palette::new(ui.visuals().dark_mode);
+    for f in flags {
+        let r = &scene.diagram.relationships[f.rel];
+        let name = |e: usize| scene.diagram.entities[e].display_name();
+        let (text, color, target) = match f.kind {
+            FlagKind::NeedsLater => (format!("{} needs later work: {}", name(r.b), name(r.a)), pal.removed, r.b),
+            FlagKind::NeedsUndecided => (format!("{} needs undecided {}", name(r.b), name(r.a)), pal.changed, r.b),
+            FlagKind::ConflictBothPlanned => (format!("conflict, both planned: {} / {}", name(r.a), name(r.b)), pal.removed, r.a),
+        };
+        if ui.selectable_label(false, RichText::new(text).color(color)).clicked() {
+            actions.push(Action::Reveal(target));
+        }
+    }
+}
+
 fn changes_list(
     ui: &mut egui::Ui,
     scene: &Scene,
@@ -2309,6 +3444,14 @@ fn node_tooltip(ui: &mut egui::Ui, scene: &Scene, n: NodeRef, field: Option<usiz
         (NodeRef::Entity(e), None) => {
             let ent = &scene.diagram.entities[e];
             ui.label(RichText::new(ent.display_name()).strong());
+            if let Some(cause) = scene.analysis.muted.get(e).copied().flatten() {
+                let why = if cause == e {
+                    "won't do".to_owned()
+                } else {
+                    format!("won't do: needs {}", scene.diagram.entities[cause].display_name())
+                };
+                ui.label(RichText::new(why).color(ui.visuals().warn_fg_color));
+            }
             if let Some(d) = &scene.diff {
                 let ed = &d.entities[e];
                 match ed.status {
@@ -2415,6 +3558,15 @@ fn help_ui(ui: &mut egui::Ui) {
                 ),
                 ("P", "hide / show both side panels"),
                 ("L", "re-layout from scratch"),
+                ("O", "roadmap: highlight open tickets"),
+                ("N / Shift+N", "roadmap: next / previous issue"),
+                ("W", "roadmap: will do in the selected milestone"),
+                ("Shift-drag / Alt-drag", "roadmap: add a dependency / a conflict · ER: Shift adds a relationship"),
+                ("click / double-click edge", "select it / edit it (label; ER: also cardinalities)"),
+                ("Delete / Backspace", "remove the selected edge"),
+                ("⌘Z / ⌘⇧Z (Ctrl+Z / Ctrl+Y)", "undo / redo an edit"),
+                ("⌘S / Ctrl+S", "save as…"),
+                ("drag ticket to a column", "roadmap: re-plan it (open area: undecided)"),
                 ("N / Shift+N", "diff: next / previous change"),
                 (
                     "⌘K / Ctrl+K",
@@ -2724,6 +3876,20 @@ mod screenshots {
         h.key_press(Key::N);
         h.key_press(Key::F);
         shot(&mut h, "diff");
+
+        // Roadmap: the example with v2.1 selected.
+        let mut h = Harness::builder()
+            .with_size(size)
+            .wgpu()
+            .build_eframe(|cc| ErApp::new(cc, Some(Source::View(Side::roadmap_example()))));
+        h.run_steps(30);
+        h.state_mut().milestone = Some(1);
+        // Zoomed in on the first epics, where the text is readable.
+        let ctx = h.ctx.clone();
+        let e = entity(&h, "offline_mode");
+        h.state_mut().apply(&ctx, Action::Center(NodeRef::Entity(e)), 0.0);
+        h.state_mut().selected = None;
+        shot(&mut h, "roadmap");
     }
 
     #[test]
@@ -2806,6 +3972,130 @@ mod screenshots {
             h.run_steps(2);
         }
         shot(&mut h, "6-long-diff-changes-scrolled");
+    }
+
+    const ROADMAP_FIXTURE: &str = r#"flowchart LR
+  %% milestone v1.11.0
+  %% milestone v1.12.0
+  %% milestone v1.13.0
+  subgraph editor["Editor"]
+    slash["Slash commands"]
+    tables["Markdown tables"]
+    public_api["Public API"]
+    wysiwyg["WYSIWYG mode"]
+  end
+  subgraph sync["Sync"]
+    offline["Offline editing"]
+    conflicts["Conflict resolution view"]
+    export_md["Export notes as Markdown"]
+  end
+  subgraph shared["Platform"]
+    sync_engine["New sync engine"]
+    semantic["Semantic search"]
+    webhooks["Webhooks"]
+  end
+  slash -->|same syntax| tables
+  sync_engine --> offline
+  conflicts --> offline
+  tables --> public_api
+  semantic --> webhooks
+  wysiwyg -.- slash
+  %% ticket slash: story #editor plan=v1.11.0 value=high complexity=low
+  %% ticket tables: story #editor plan=v1.12.0 value=low
+  %% ticket public_api: story #editor #sync
+  %% ticket wysiwyg: story #editor plan=no
+  %% ticket offline: story #sync plan=v1.12.0 value=high complexity=high
+  %% ticket conflicts: spike #sync #mobile plan=v1.13.0 complexity=low
+  %% ticket export_md: story #sync
+  %% ticket sync_engine: story #all plan=v1.11.0 value=low complexity=high debt=higher
+  %% ticket semantic: spike #all #mobile
+  %% ticket webhooks: story #all plan=v1.12.0
+"#;
+
+    #[test]
+    #[ignore = "needs a GPU; writes PNGs for manual inspection"]
+    fn render_roadmap() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/screenshots/roadmap");
+        std::fs::create_dir_all(&dir).unwrap();
+        let side = Side::Text { name: "roadmap.mmd".into(), text: ROADMAP_FIXTURE.into() };
+        let mut h = Harness::builder().with_size(vec2(1480.0, 920.0)).wgpu().build_eframe(|cc| ErApp::new(cc, Some(Source::View(side.clone()))));
+        let shot = |h: &mut Harness<'_, ErApp>, name: &str| {
+            h.run_steps(90);
+            h.render().unwrap().save(dir.join(format!("{name}.png"))).unwrap();
+        };
+        h.run_steps(5);
+        assert!(h.state().scene.as_ref().unwrap().is_roadmap());
+        h.state_mut().milestone = Some(1);
+        shot(&mut h, "1-roadmap");
+        h.state_mut().focus_open = true;
+        shot(&mut h, "2-roadmap-focus");
+        h.state_mut().focus_open = false;
+        let ctx = h.ctx.clone();
+        h.state_mut().apply(&ctx, Action::Toggle(NodeRef::Group(1)), 0.0);
+        shot(&mut h, "3-roadmap-collapsed-epic");
+    }
+
+    #[test]
+    #[ignore = "needs a GPU; writes PNGs for manual inspection"]
+    fn render_roadmap_editing() {
+        use crate::model::RelKind;
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/screenshots/roadmap");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = Harness::builder().with_size(vec2(1480.0, 920.0)).wgpu().build_eframe(|cc| ErApp::new(cc, Some(Source::View(Side::roadmap_example()))));
+        h.run_steps(5);
+        let ctx = h.ctx.clone();
+        let id = |h: &Harness<'_, ErApp>, s: &str| h.state().scene.as_ref().unwrap().diagram.entity_index(s).unwrap();
+        let (sa, nr, pdf) = (id(&h, "slash_commands"), id(&h, "wysiwyg"), id(&h, "markdown_tables"));
+        h.state_mut().apply(&ctx, Action::Center(NodeRef::Entity(sa)), 0.0);
+        h.state_mut().apply(&ctx, Action::AddEdge(sa, pdf, RelKind::Dependency), 0.0);
+        let rels = h.state().scene.as_ref().unwrap().diagram.relationships.clone();
+        let conflict = rels.iter().position(|r| r.kind == RelKind::Conflict && (r.a == nr || r.b == nr)).unwrap();
+        h.state_mut().label_editor = Some((conflict, "budget".into()));
+        h.state_mut().apply(&ctx, Action::CommitEdgeLabel, 0.0);
+        h.state_mut().apply(&ctx, Action::SelectEdge(Some(conflict)), 0.0);
+        h.run_steps(60);
+        // A dependency being drawn from the full-text search ticket to the pointer.
+        let ri = id(&h, "full_text");
+        h.state_mut().drag = Some(Drag::Link { from: ri, kind: RelKind::Dependency });
+        h.event(egui::Event::PointerMoved(pos2(900.0, 300.0)));
+        h.run_steps(30);
+        h.render().unwrap().save(dir.join("4-roadmap-editing.png")).unwrap();
+        h.state_mut().drag = None;
+        h.state_mut().selected = Some(NodeRef::Entity(sa));
+        h.state_mut().selected_edge = None;
+        h.run_steps(30);
+        h.render().unwrap().save(dir.join("5-roadmap-ticket-details.png")).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs a GPU; writes PNGs for manual inspection"]
+    fn render_er_editing() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/screenshots/er-editing");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = Harness::builder().with_size(vec2(1480.0, 920.0)).wgpu().build_eframe(|cc| ErApp::new(cc, Some(Source::View(Side::example()))));
+        h.run_steps(5);
+        let ctx = h.ctx.clone();
+        let e = 0;
+        h.state_mut().selected = Some(NodeRef::Entity(e));
+        h.state_mut().apply(&ctx, Action::Center(NodeRef::Entity(e)), 0.0);
+        h.state_mut().apply(&ctx, Action::Toggle(NodeRef::Entity(e)), 0.0);
+        h.run_steps(60);
+        h.render().unwrap().save(dir.join("1-details.png")).unwrap();
+        h.state_mut().apply(&ctx, Action::EditField(e, Some(0)), 0.0);
+        h.run_steps(10);
+        h.render().unwrap().save(dir.join("2-field.png")).unwrap();
+        h.state_mut().er.field = None;
+        let ri = h.state().scene.as_ref().unwrap().diagram.relationships_of(e).next().unwrap();
+        h.state_mut().apply(&ctx, Action::SelectEdge(Some(ri)), 0.0);
+        h.state_mut().apply(&ctx, Action::EditEdgeLabel(ri), 0.0);
+        h.run_steps(30);
+        h.render().unwrap().save(dir.join("3-relationship.png")).unwrap();
+        h.state_mut().er.rel = None;
+        h.state_mut().apply(&ctx, Action::EditDescription(e), 0.0);
+        h.state_mut().drag = Some(Drag::Link { from: e, kind: RelKind::Er });
+        h.event(egui::Event::PointerMoved(pos2(900.0, 300.0)));
+        h.run_steps(30);
+        h.render().unwrap().save(dir.join("4-description-and-link.png")).unwrap();
     }
 
     #[test]
@@ -2923,6 +4213,8 @@ mod screenshots {
             include_str!("app.rs"),
             include_str!("canvas.rs"),
             include_str!("diff.rs"),
+            include_str!("roadmap.rs"),
+            include_str!("canvas_roadmap.rs"),
         ]
         .concat()
         .chars()
@@ -3028,6 +4320,206 @@ mod screenshots {
         );
     }
 
+    #[test]
+    fn planning_writes_the_file_cascades_and_undoes_in_one_step() {
+        use crate::roadmap::Plan;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("r.mmd");
+        std::fs::write(&p, "flowchart LR\n%% milestone m1\na -.- b\n").unwrap();
+        let mut h = headless(Some(Source::View(Side::File(p.clone()))));
+        h.run_steps(2);
+        let ctx = h.ctx.clone();
+        let a = h.state().scene.as_ref().unwrap().diagram.entity_index("a").unwrap();
+        // The file gained a ticket line from outside since it was loaded: edits still land right.
+        std::fs::write(&p, "flowchart LR\n%% milestone m1\na -.- b\n%% ticket b: value=high\n").unwrap();
+        h.state_mut().apply(&ctx, Action::SetPlan(NodeRef::Entity(a), Plan::In(0)), 0.0);
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("%% ticket a: plan=m1") && text.contains("%% ticket b: plan=no value=high"), "{text}");
+        assert!(h.state().status.contains("won't do"), "{}", h.state().status);
+        h.state_mut().apply(&ctx, Action::Undo, 0.0);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "flowchart LR\n%% milestone m1\na -.- b\n%% ticket b: value=high\n");
+        h.state_mut().apply(&ctx, Action::Redo, 0.0);
+        assert!(std::fs::read_to_string(&p).unwrap().contains("plan=m1"));
+    }
+
+    #[test]
+    fn in_memory_roadmaps_are_edited_and_marked_unsaved() {
+        use crate::roadmap::{Rating, RatingKind};
+        let mut h = headless(Some(Source::View(text("r.mmd", "flowchart LR\na\n"))));
+        h.run_steps(2);
+        let ctx = h.ctx.clone();
+        h.state_mut().apply(&ctx, Action::SetRating(0, RatingKind::Value, Rating::High), 0.0);
+        let Some(Source::View(Side::Text { text, .. })) = &h.state().source else { panic!() };
+        assert!(text.contains("%% ticket a: value=high"));
+        assert!(h.state().unsaved);
+        assert_eq!(h.state().scene.as_ref().unwrap().diagram.roadmap.as_ref().unwrap().tickets[0].value, Rating::High);
+    }
+
+    #[test]
+    fn a_failed_write_changes_nothing() {
+        use crate::roadmap::{Rating, RatingKind};
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("r.mmd");
+        std::fs::write(&p, "flowchart LR\na\n").unwrap();
+        let mut h = headless(Some(Source::View(Side::File(p.clone()))));
+        h.run_steps(2);
+        let mut perm = std::fs::metadata(dir.path()).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(dir.path(), perm.clone()).unwrap();
+        let ctx = h.ctx.clone();
+        h.state_mut().apply(&ctx, Action::SetRating(0, RatingKind::Value, Rating::High), 0.0);
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        std::fs::set_permissions(dir.path(), perm).unwrap();
+        assert!(h.state().status.starts_with("Cannot"), "{}", h.state().status);
+        assert!(h.state().editor.undo.is_empty());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "flowchart LR\na\n");
+    }
+
+    #[test]
+    fn w_plans_the_selection_in_the_selected_milestone_and_epics_plan_all() {
+        use crate::roadmap::Plan;
+        let mut h = headless(Some(Source::View(text("r.mmd", "flowchart LR\n%% milestone m1\nsubgraph E[\"Epic\"]\na\nb\nend\n"))));
+        h.run_steps(2);
+        let ctx = h.ctx.clone();
+        h.state_mut().apply(&ctx, Action::PlanSelected, 0.0);
+        assert!(h.state().status.contains("milestone"), "nothing selected: says what to do");
+        h.state_mut().milestone = Some(0);
+        h.state_mut().selected = Some(NodeRef::Group(0));
+        h.state_mut().apply(&ctx, Action::PlanSelected, 0.0);
+        let rm = h.state().scene.as_ref().unwrap().diagram.roadmap.clone().unwrap();
+        assert!(rm.tickets.iter().all(|t| t.plan == Plan::In(0)));
+    }
+
+    #[test]
+    fn milestones_are_added_renamed_and_removed_with_confirmation() {
+        use crate::roadmap::Plan;
+        let mut h = headless(Some(Source::View(text("r.mmd", "flowchart LR\n%% milestone m1\na\n%% ticket a: plan=m1\n"))));
+        h.run_steps(2);
+        let ctx = h.ctx.clone();
+        h.state_mut().apply(&ctx, Action::MilestoneEdit(None), 0.0);
+        h.state_mut().milestone_editor.as_mut().unwrap().1 = "m2".into();
+        h.state_mut().apply(&ctx, Action::CommitMilestone, 0.0);
+        h.state_mut().apply(&ctx, Action::MilestoneEdit(Some(0)), 0.0);
+        h.state_mut().milestone_editor.as_mut().unwrap().1 = "v1.0".into();
+        h.state_mut().apply(&ctx, Action::CommitMilestone, 0.0);
+        let rm = |h: &Harness<'_, ErApp>| h.state().scene.as_ref().unwrap().diagram.roadmap.clone().unwrap();
+        assert_eq!(rm(&h).milestones, ["v1.0", "m2"]);
+        assert_eq!(rm(&h).tickets[0].plan, Plan::In(0));
+        h.state_mut().apply(&ctx, Action::RemoveMilestone(0), 0.0);
+        assert_eq!(h.state().confirm_remove, Some(0), "has a ticket: asks first");
+        h.state_mut().apply(&ctx, Action::ConfirmRemoveMilestone, 0.0);
+        assert_eq!(rm(&h).milestones, ["m2"]);
+        assert_eq!(rm(&h).tickets[0].plan, Plan::Undecided);
+    }
+
+    #[test]
+    fn dragging_a_planned_ticket_to_another_column_replans_it() {
+        use crate::roadmap::Plan;
+        let mut h = headless(Some(Source::View(text("r.mmd", "flowchart LR\n%% milestone m1\n%% milestone m2\na\n%% ticket a: plan=m1\n"))));
+        h.run_steps(2);
+        let ctx = h.ctx.clone();
+        let plan = |h: &Harness<'_, ErApp>| h.state().scene.as_ref().unwrap().diagram.roadmap.as_ref().unwrap().tickets[0].plan;
+        h.state_mut().scene.as_mut().unwrap().drag(NodeRef::Entity(0), vec2(crate::timeline::COL_W, 0.0));
+        h.state_mut().drop_ticket(&ctx, NodeRef::Entity(0));
+        assert_eq!(plan(&h), Plan::In(1));
+        h.state_mut().scene.as_mut().unwrap().drag(NodeRef::Entity(0), vec2(crate::timeline::COL_W * 1.5, 0.0));
+        let dropped = h.state().scene.as_ref().unwrap().entity_rect(0, Which::Target).center();
+        h.state_mut().drop_ticket(&ctx, NodeRef::Entity(0));
+        assert_eq!(plan(&h), Plan::Undecided);
+        let now = h.state().scene.as_ref().unwrap().entity_rect(0, Which::Target).center();
+        assert!((now - dropped).length() < 1.0, "stays where it was dropped: {now:?} vs {dropped:?}");
+    }
+
+    #[test]
+    fn edges_are_added_relabelled_and_removed() {
+        use crate::model::RelKind;
+        let mut h = headless(Some(Source::View(text("r.mmd", "flowchart LR\na\nb\nc --> d --> e\n"))));
+        h.run_steps(2);
+        let ctx = h.ctx.clone();
+        let i = |h: &Harness<'_, ErApp>, id: &str| h.state().scene.as_ref().unwrap().diagram.entity_index(id).unwrap();
+        let (a, b) = (i(&h, "a"), i(&h, "b"));
+        h.state_mut().apply(&ctx, Action::AddEdge(a, b, RelKind::Dependency), 0.0);
+        let rels = |h: &Harness<'_, ErApp>| h.state().scene.as_ref().unwrap().diagram.relationships.clone();
+        let ri = rels(&h).iter().position(|r| r.a == a && r.b == b).unwrap();
+        h.state_mut().apply(&ctx, Action::EditEdgeLabel(ri), 0.0);
+        h.state_mut().label_editor.as_mut().unwrap().1 = "first".into();
+        h.state_mut().apply(&ctx, Action::CommitEdgeLabel, 0.0);
+        assert_eq!(rels(&h)[ri].label, "first");
+        h.state_mut().apply(&ctx, Action::RemoveEdge(ri), 0.0);
+        assert!(!rels(&h).iter().any(|r| r.a == a && r.b == b));
+        // A chained edge cannot be removed from the app.
+        let chained = rels(&h).iter().position(|r| r.label.is_empty()).unwrap();
+        h.state_mut().apply(&ctx, Action::RemoveEdge(chained), 0.0);
+        assert!(h.state().status.contains("written together with others"), "{}", h.state().status);
+    }
+
+    #[test]
+    fn an_edge_to_itself_or_a_duplicate_is_not_added() {
+        use crate::model::RelKind;
+        let mut h = headless(Some(Source::View(text("r.mmd", "flowchart LR\na --> b\n"))));
+        h.run_steps(2);
+        let ctx = h.ctx.clone();
+        h.state_mut().apply(&ctx, Action::AddEdge(0, 0, RelKind::Dependency), 0.0);
+        h.state_mut().apply(&ctx, Action::AddEdge(0, 1, RelKind::Dependency), 0.0);
+        assert_eq!(h.state().scene.as_ref().unwrap().diagram.relationships.len(), 1);
+    }
+
+    #[test]
+    fn the_selected_milestone_follows_its_name_across_edits() {
+        use crate::roadmap::Plan;
+        let mut h = headless(Some(Source::View(text("r.mmd", "flowchart LR\n%% milestone m1\n%% milestone m2\na -.- b\n"))));
+        h.run_steps(2);
+        let ctx = h.ctx.clone();
+        h.state_mut().milestone = Some(1);
+        h.state_mut().apply(&ctx, Action::MoveMilestone(1, true), 0.0);
+        assert_eq!(h.state().milestone, Some(0), "m2 moved first and stays selected");
+        h.state_mut().apply(&ctx, Action::RemoveMilestone(0), 0.0);
+        assert_eq!(h.state().milestone, None, "the selected milestone is gone");
+        // W now has no milestone: nothing is written, not even the conflict cascade.
+        h.state_mut().selected = Some(NodeRef::Entity(0));
+        h.state_mut().apply(&ctx, Action::PlanSelected, 0.0);
+        let Some(Source::View(Side::Text { text, .. })) = &h.state().source else { panic!() };
+        assert!(!text.contains("%% ticket"), "{text}");
+        // An out-of-range milestone is refused too.
+        h.state_mut().apply(&ctx, Action::SetPlan(NodeRef::Entity(0), Plan::In(7)), 0.0);
+        let Some(Source::View(Side::Text { text, .. })) = &h.state().source else { panic!() };
+        assert!(!text.contains("%% ticket"), "{text}");
+    }
+
+    #[test]
+    fn open_dialogs_follow_their_target_across_an_outside_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("r.mmd");
+        std::fs::write(&p, "flowchart LR\n%% milestone m1\n%% milestone m2\na --> b\n").unwrap();
+        let mut h = headless(Some(Source::View(Side::File(p.clone()))));
+        h.run_steps(2);
+        let ctx = h.ctx.clone();
+        h.state_mut().apply(&ctx, Action::EditEdgeLabel(0), 0.0);
+        h.state_mut().milestone_editor = Some((Some(1), "m2".into()));
+        // Saved in another editor: a new edge and milestone come first.
+        std::fs::write(&p, "flowchart LR\n%% milestone m0\n%% milestone m1\n%% milestone m2\nx --> y\na --> b\n").unwrap();
+        h.state_mut().apply(&ctx, Action::Reload, 0.0);
+        let st = h.state();
+        let d = &st.scene.as_ref().unwrap().diagram;
+        let (ri, _) = st.label_editor.clone().unwrap();
+        assert_eq!(d.entities[d.relationships[ri].a].id, "a", "still the a → b edge");
+        assert_eq!(st.milestone_editor.as_ref().unwrap().0, Some(2), "still m2");
+    }
+
+    #[test]
+    fn backspace_on_a_selected_ticket_does_not_remove_an_old_edge_selection() {
+        let mut h = headless(Some(Source::View(text("r.mmd", "flowchart LR\na --> b\nc\n"))));
+        h.run_steps(2);
+        let ctx = h.ctx.clone();
+        h.state_mut().apply(&ctx, Action::SelectEdge(Some(0)), 0.0);
+        h.state_mut().apply(&ctx, Action::Cycle(true), 0.0);
+        assert!(h.state().selected.is_some());
+        h.key_press(Key::Backspace);
+        h.run_steps(2);
+        assert_eq!(h.state().scene.as_ref().unwrap().diagram.relationships.len(), 1);
+    }
+
     fn headless(initial: Option<Source>) -> Harness<'static, ErApp> {
         Harness::builder()
             .with_size(vec2(1200.0, 800.0))
@@ -3039,6 +4531,184 @@ mod screenshots {
             name: name.into(),
             text: t.into(),
         }
+    }
+
+
+    // ---- editing ER diagrams ----
+
+    fn er_file(t: &str) -> (tempfile::TempDir, PathBuf, Harness<'static, ErApp>) {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("m.mmd");
+        std::fs::write(&p, t).unwrap();
+        let mut h = headless(Some(Source::View(Side::File(p.clone()))));
+        h.run_steps(2);
+        (dir, p, h)
+    }
+
+    fn idx(h: &Harness<'static, ErApp>, id: &str) -> usize {
+        h.state().scene.as_ref().unwrap().diagram.entity_index(id).unwrap_or_else(|| panic!("no {id}"))
+    }
+
+    const ER: &str = "erDiagram\n    A ||--o{ B : x\n    A {\n        int id PK\n        text name\n    }\n";
+
+    #[test]
+    fn er_rename_keeps_position_and_selection() {
+        let (_d, p, mut h) = er_file(ER);
+        let ctx = h.ctx.clone();
+        let a = idx(&h, "A");
+        h.state_mut().scene.as_mut().unwrap().drag(NodeRef::Entity(a), vec2(500.0, 300.0));
+        h.state_mut().scene.as_mut().unwrap().drag_finished(NodeRef::Entity(a));
+        let pos = h.state().scene.as_ref().unwrap().entity_rect(a, Which::Target).center();
+        h.state_mut().selected = Some(NodeRef::Entity(a));
+        h.state_mut().apply(&ctx, Action::RenameEntity(a), 0.0);
+        h.state_mut().er.rename.as_mut().expect("rename window").1 = "Z".into();
+        h.state_mut().er_commit_rename(&ctx);
+        assert!(std::fs::read_to_string(&p).unwrap().contains("    Z ||--o{ B : x\n    Z {"));
+        let z = idx(&h, "Z");
+        let st = h.state();
+        assert_eq!(st.scene.as_ref().unwrap().entity_rect(z, Which::Target).center(), pos);
+        assert_eq!(st.selected, Some(NodeRef::Entity(z)));
+        assert!(st.er.rename.is_none());
+        h.state_mut().apply(&ctx, Action::Undo, 0.0);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), ER);
+        let a = idx(&h, "A");
+        assert_eq!(h.state().scene.as_ref().unwrap().entity_rect(a, Which::Target).center(), pos);
+    }
+
+    #[test]
+    fn er_description_edit_writes_file() {
+        let (_d, p, mut h) = er_file(ER);
+        let ctx = h.ctx.clone();
+        let a = idx(&h, "A");
+        h.state_mut().apply(&ctx, Action::EditDescription(a), 0.0);
+        {
+            let d = h.state_mut().er.desc.as_mut().expect("description window");
+            d.tags = "#pii x".into();
+            d.text = "Hello".into();
+        }
+        h.state_mut().er_commit_description(&ctx);
+        assert!(std::fs::read_to_string(&p).unwrap().contains("    %% describe A: #pii #x Hello\n"));
+        let e = &h.state().scene.as_ref().unwrap().diagram.entities[idx(&h, "A")];
+        assert_eq!(e.description.as_deref(), Some("Hello"));
+        let a = idx(&h, "A");
+        h.state_mut().apply(&ctx, Action::EditDescription(a), 0.0);
+        assert_eq!(h.state().er.desc.as_ref().unwrap().tags, "#pii #x", "prefilled");
+    }
+
+    #[test]
+    fn er_delete_entity_confirms() {
+        let (_d, p, mut h) = er_file(ER);
+        let ctx = h.ctx.clone();
+        let a = idx(&h, "A");
+        h.state_mut().apply(&ctx, Action::DeleteEntity(a), 0.0);
+        assert_eq!(h.state().er.confirm_delete.as_deref(), Some("A"));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), ER, "asks first");
+        h.state_mut().er_commit_delete(&ctx);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "erDiagram\n    B\n");
+    }
+
+    #[test]
+    fn er_add_entity_selects_it() {
+        let (_d, p, mut h) = er_file(ER);
+        let ctx = h.ctx.clone();
+        h.state_mut().apply(&ctx, Action::AddEntity, 0.0);
+        *h.state_mut().er.add.as_mut().expect("add window") = "NEW".into();
+        h.state_mut().er_commit_add(&ctx);
+        assert!(std::fs::read_to_string(&p).unwrap().ends_with("    }\n    NEW\n"));
+        assert_eq!(h.state().selected, Some(NodeRef::Entity(idx(&h, "NEW"))));
+    }
+
+    #[test]
+    fn er_edit_disabled_in_diff() {
+        let a = text("a.mmd", ER);
+        let mut h = headless(Some(Source::Diff { old: a.clone(), new: a }));
+        h.run_steps(2);
+        assert!(!h.state().editable());
+        let h = headless(Some(Source::View(text("a.mmd", ER))));
+        assert!(h.state().editable());
+    }
+
+    #[test]
+    fn er_field_add_edit_move_delete() {
+        let (_d, p, mut h) = er_file(ER);
+        let ctx = h.ctx.clone();
+        let a = idx(&h, "A");
+        h.state_mut().apply(&ctx, Action::EditField(a, None), 0.0);
+        {
+            let f = h.state_mut().er.field.as_mut().expect("field window");
+            (f.ty, f.name, f.fk) = ("int".into(), "owner".into(), true);
+        }
+        h.state_mut().er_commit_field(&ctx);
+        assert!(std::fs::read_to_string(&p).unwrap().contains("        text name\n        int owner FK\n    }"));
+        h.state_mut().apply(&ctx, Action::EditField(a, Some(1)), 0.0);
+        {
+            let f = h.state_mut().er.field.as_mut().unwrap();
+            assert_eq!((f.ty.as_str(), f.name.as_str()), ("text", "name"), "prefilled");
+            f.comment = "shown".into();
+        }
+        h.state_mut().er_commit_field(&ctx);
+        assert!(std::fs::read_to_string(&p).unwrap().contains("        text name \"shown\"\n"));
+        h.state_mut().apply(&ctx, Action::MoveField(a, 2, true), 0.0);
+        assert!(std::fs::read_to_string(&p).unwrap().contains("        int owner FK\n        text name"));
+        h.state_mut().apply(&ctx, Action::DeleteField(a, 0), 0.0);
+        assert!(!std::fs::read_to_string(&p).unwrap().contains("int id PK"));
+    }
+
+    #[test]
+    fn er_one_line_field_is_refused_with_reason() {
+        let (_d, _p, mut h) = er_file("erDiagram\n    A { int x }\n");
+        let ctx = h.ctx.clone();
+        h.state_mut().apply(&ctx, Action::DeleteField(0, 0), 0.0);
+        assert!(h.state().status.contains("one line"), "{}", h.state().status);
+    }
+
+    #[test]
+    fn er_new_relationship_opens_its_editor() {
+        let (_d, p, mut h) = er_file("erDiagram\n    A ||--o{ B : x\n    C\n");
+        let ctx = h.ctx.clone();
+        let (a, c) = (idx(&h, "A"), idx(&h, "C"));
+        h.state_mut().apply(&ctx, Action::AddEdge(a, c, RelKind::Er), 0.0);
+        assert!(std::fs::read_to_string(&p).unwrap().contains("    A ||--o{ C : \"\"\n"));
+        let st = h.state();
+        let r = st.er.rel.as_ref().expect("relationship window");
+        let d = &st.scene.as_ref().unwrap().diagram;
+        assert_eq!((d.entities[d.relationships[r.index].a].id.as_str(), d.entities[d.relationships[r.index].b].id.as_str()), ("A", "C"));
+    }
+
+    #[test]
+    fn er_relationship_window_follows_its_relationship_across_undo() {
+        let t = "erDiagram\n    X ||--o{ Y : zero\n    A ||--o{ B : first\n    A ||--o{ B : second\n";
+        let (_d, p, mut h) = er_file(t);
+        let ctx = h.ctx.clone();
+        h.state_mut().apply(&ctx, Action::RemoveEdge(0), 0.0);
+        h.state_mut().apply(&ctx, Action::EditEdgeLabel(1), 0.0);
+        assert_eq!(h.state().er.rel.as_ref().unwrap().spec.label, "second");
+        h.state_mut().apply(&ctx, Action::Undo, 0.0);
+        assert_eq!(h.state().er.rel.as_ref().unwrap().index, 2, "still `second`");
+        h.state_mut().er.rel.as_mut().unwrap().spec.label = "changed".into();
+        h.state_mut().er_commit_rel(&ctx);
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains(": first\n") && text.contains(": \"changed\"\n"), "{text}");
+    }
+
+    #[test]
+    fn er_relationship_edit_and_delete_by_key() {
+        let (_d, p, mut h) = er_file(ER);
+        let ctx = h.ctx.clone();
+        h.state_mut().apply(&ctx, Action::EditEdgeLabel(0), 0.0);
+        {
+            let r = h.state_mut().er.rel.as_mut().expect("relationship window");
+            assert_eq!(r.spec.label, "x");
+            r.spec.card_b = crate::model::Cardinality::OneOrMany;
+            r.spec.identifying = false;
+            r.spec.label = "has".into();
+        }
+        h.state_mut().er_commit_rel(&ctx);
+        assert!(std::fs::read_to_string(&p).unwrap().contains("    A ||..|{ B : \"has\"\n"));
+        h.state_mut().apply(&ctx, Action::SelectEdge(Some(0)), 0.0);
+        h.key_press(Key::Backspace);
+        h.run_steps(2);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "erDiagram\n    A {\n        int id PK\n        text name\n    }\n    B\n");
     }
 
     #[test]
@@ -3274,5 +4944,54 @@ mod screenshots {
         h.state_mut().apply(&ctx, Action::ShowAbout, 0.0);
         h.run_steps(10);
         h.render().unwrap().save(dir.join("18-about.png")).unwrap();
+    }
+
+    #[test]
+    fn roadmap_milestone_focus_and_issue_navigation() {
+        let mut h = headless(Some(Source::View(Side::Text {
+            name: "r.mmd".into(),
+            text: "flowchart LR\n%% milestone m1\n%% milestone m2\nlate --> early\na\n%% ticket late: plan=m2\n%% ticket early: plan=m1\n".into(),
+        })));
+        h.run_steps(2);
+        let ctx = h.ctx.clone();
+        h.state_mut().apply(&ctx, Action::SelectMilestone(Some(1)), 0.0);
+        assert_eq!(h.state().milestone, Some(1));
+        h.state_mut().apply(&ctx, Action::ToggleFocusOpen, 0.0);
+        assert!(h.state().focus_open);
+        h.state_mut().apply(&ctx, Action::NextChange(true), 0.0);
+        let scene = h.state().scene.as_ref().unwrap();
+        assert_eq!(h.state().selected, scene.diagram.entity_index("early").map(NodeRef::Entity), "N steps to the flagged dependent");
+        assert!(h.state().status.contains("1 issue"), "{}", h.state().status);
+    }
+
+    #[test]
+    fn view_state_of_a_roadmap_is_saved_and_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("r.mmd");
+        std::fs::write(&file, "flowchart LR\n%% milestone m1\na\n%% ticket a: plan=m1\n").unwrap();
+        let saved = SavedLayout {
+            milestone: Some("m1".into()),
+            focus_open: true,
+            entities: [("a".into(), crate::scene::SavedNode { open: false, x: 0.0, y: 0.0 })].into(),
+            ..Default::default()
+        };
+        crate::persist::save(&crate::persist::LayoutKey::Path(file.clone()), &saved).unwrap();
+        let mut h = headless(Some(Source::View(Side::File(file))));
+        h.run_steps(2);
+        assert_eq!(h.state().milestone, Some(0));
+        assert!(h.state().focus_open);
+    }
+
+    #[test]
+    fn roadmap_example_loads_and_er_only_commands_are_absent() {
+        let mut h = headless(None);
+        h.run_steps(2);
+        let ctx = h.ctx.clone();
+        h.state_mut().apply(&ctx, Action::LoadRoadmapExample, 0.0);
+        assert!(h.state().scene.as_ref().unwrap().is_roadmap());
+        let titles: Vec<String> = h.state().palette_items().into_iter().map(|i| i.title).collect();
+        assert!(titles.iter().any(|t| t == "Focus: open tickets"));
+        assert!(!titles.iter().any(|t| t.starts_with("Grouping:")), "grouping does not apply");
+        assert!(!titles.iter().any(|t| t.starts_with("Compare with")), "no diff for roadmaps");
     }
 }

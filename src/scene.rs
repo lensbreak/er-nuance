@@ -14,6 +14,7 @@ use crate::diff::{self, DiffMarks, EntityDiff, Status};
 use crate::grouping::{self, Grouping, GroupingMode};
 use crate::layout::{self, place_new, remove_overlaps};
 use crate::model::Diagram;
+use crate::{roadmap, timeline};
 
 pub const HEADER_H: f32 = 28.0;
 pub const ROW_H: f32 = 18.0;
@@ -33,6 +34,9 @@ pub const TAG_DOT: f32 = 10.0;
 /// Width of entity boxes while descriptions are shown.
 pub const DESC_W: f32 = 300.0;
 pub const DESC_PAD: f32 = 7.0;
+/// Roadmap tickets: width of the type badge before the title, height of the chips line.
+pub const TICKET_BADGE: f32 = 20.0;
+pub const TICKET_LINE: f32 = 16.0;
 const TOP_GAP: f32 = 50.0;
 const INNER_GAP: f32 = 46.0;
 
@@ -173,6 +177,12 @@ pub struct SavedLayout {
     /// Highlighted tags (an app setting, like `panels_hidden`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// Roadmaps: the selected milestone, by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<String>,
+    /// Roadmaps: open tickets highlighted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub focus_open: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -196,6 +206,13 @@ pub struct Scene {
     pub fields_visible: bool,
     /// In diff mode: what changed, by index into `diagram`.
     pub diff: Option<DiffMarks>,
+    /// Roadmaps: the time-axis layout (columns, rows) last computed.
+    pub timeline: Option<timeline::Layout>,
+    /// Roadmaps: muting and flags.
+    pub analysis: roadmap::Analysis,
+    /// Roadmaps: where each open ticket was put (x absolute, y from its row's top), kept while
+    /// its epic is collapsed.
+    floating: Vec<Option<Pos2>>,
 }
 
 impl Scene {
@@ -217,15 +234,22 @@ impl Scene {
         saved: Option<&SavedLayout>,
         m: &dyn Measure,
     ) -> Self {
+        // Roadmap epics are the file's subgraphs; other groupings do not apply.
+        let mode = if diagram.is_roadmap() { GroupingMode::File } else { mode };
         let grouping = grouping::compute(&diagram, mode);
         let saved = saved.filter(|s| s.mode == Some(mode));
+        let roadmap = diagram.is_roadmap();
 
         let ents = diagram
             .entities
             .iter()
             .enumerate()
             .map(|(i, e)| {
-                let geom = entity_geom(e, diff.as_ref().map(|d| &d.entities[i]), m);
+                let geom = if roadmap {
+                    ticket_geom(e, m)
+                } else {
+                    entity_geom(e, diff.as_ref().map(|d| &d.entities[i]), m)
+                };
                 let s = saved.and_then(|s| s.entities.get(&e.id));
                 EntState {
                     show_fields: s.is_some_and(|s| s.open),
@@ -262,9 +286,10 @@ impl Scene {
                     GROUP_HEADER_H + GROUP_SUB_H + lines as f32 * GROUP_LIST_ROW + PAD,
                 );
                 GrpState {
+                    // Roadmap epics start open: their rows are the roadmap.
                     expanded: saved
                         .and_then(|s| s.groups.get(&g.name))
-                        .is_some_and(|s| s.open),
+                        .map_or(roadmap, |s| s.open),
                     pos: Pos2::ZERO,
                     shown: Pos2::ZERO,
                     collapsed,
@@ -286,13 +311,28 @@ impl Scene {
             show_descriptions,
             fields_visible,
             diff,
+            timeline: None,
+            analysis: roadmap::Analysis::default(),
+            floating: Vec::new(),
         };
+        scene.analysis = roadmap::analyze(&scene.diagram);
         scene.place(saved);
         scene
     }
 
     /// Lays out everything without a saved position (or everything, if `saved` is `None`).
     fn place(&mut self, saved: Option<&SavedLayout>) {
+        if self.is_roadmap() {
+            let floating = (0..self.ents.len())
+                .map(|e| {
+                    let s = saved?.entities.get(&self.diagram.entities[e].id)?;
+                    Some(pos2(s.x, s.y))
+                })
+                .collect();
+            self.layout_timeline(floating);
+            self.snap();
+            return;
+        }
         for g in 0..self.grps.len() {
             let members = self.grouping.groups[g].members.clone();
             let known: Vec<Option<Pos2>> = members
@@ -578,8 +618,89 @@ impl Scene {
         let p = if w == Which::Target { s.pos } else { s.shown };
         match self.group_of(e) {
             Some(g) => self.group_pos(g, w) + p.to_vec2(),
-            None => p,
+            None => p + self.ungrouped_offset(),
         }
+    }
+
+    // ---- roadmaps ----------------------------------------------------------------------------
+
+    pub fn is_roadmap(&self) -> bool {
+        self.diagram.is_roadmap()
+    }
+
+    /// The milestone a ticket is planned in.
+    pub fn column_of(&self, e: usize) -> Option<usize> {
+        match self.diagram.roadmap.as_ref()?.tickets[e].plan {
+            crate::roadmap::Plan::In(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// The milestone column a ticket's centre is in now (e.g. after dragging it); `None` for the
+    /// open area or left of the first column.
+    pub fn drop_column(&self, e: usize) -> Option<usize> {
+        let t = self.timeline.as_ref()?;
+        let x = self.entity_rect(e, Which::Target).center().x;
+        t.columns.windows(2).position(|w| x >= w[0] && x < w[1])
+    }
+
+    /// Ungrouped tickets of a roadmap are positioned relative to their row, like grouped ones.
+    fn ungrouped_offset(&self) -> Vec2 {
+        match &self.timeline {
+            Some(t) if t.rows.len() > self.grps.len() => vec2(0.0, t.rows[self.grps.len()].0),
+            _ => Vec2::ZERO,
+        }
+    }
+
+    /// Re-runs the time-axis layout, keeping floating tickets where they are.
+    fn layout_timeline_keep(&mut self) {
+        // Positions of tickets in open rows may have been dragged; collapsed rows keep theirs.
+        let mut floating = std::mem::take(&mut self.floating);
+        floating.resize(self.ents.len(), None);
+        for (e, f) in floating.iter_mut().enumerate() {
+            let open_row = self.group_of(e).is_none_or(|g| self.grps[g].expanded);
+            if self.column_of(e).is_none() && open_row && self.timeline.is_some() {
+                *f = Some(self.ents[e].pos);
+            }
+        }
+        self.layout_timeline(floating);
+    }
+
+    /// Lays out rows (epics, then ungrouped tickets) and columns (milestones, then the open
+    /// area). `floating`: where floating tickets were put (x absolute, y from their row's top).
+    fn layout_timeline(&mut self, floating: Vec<Option<Pos2>>) {
+        let n = self.ents.len();
+        let sizes: Vec<Vec2> = (0..n).map(|e| self.entity_size(e)).collect();
+        let column: Vec<Option<usize>> = (0..n).map(|e| self.column_of(e)).collect();
+        let mut rows: Vec<Vec<usize>> = self.grouping.groups.iter().map(|g| g.members.clone()).collect();
+        let loose: Vec<usize> = (0..n).filter(|&e| self.group_of(e).is_none()).collect();
+        if !loose.is_empty() {
+            rows.push(loose);
+        }
+        let mut collapsed: Vec<bool> = self.grps.iter().map(|g| !g.expanded).collect();
+        collapsed.resize(rows.len(), false);
+        let saved: Vec<Option<Pos2>> = (0..n).map(|e| if column[e].is_none() { floating[e] } else { None }).collect();
+        let milestones = self.diagram.roadmap.as_ref().map_or(0, |r| r.milestones.len());
+        let l = timeline::layout(&timeline::Input { sizes: &sizes, column: &column, rows: &rows, collapsed: &collapsed, saved: &saved, milestones });
+        let mut floating = floating;
+        floating.resize(n, None);
+        for (r, members) in rows.iter().enumerate() {
+            let top = vec2(0.0, l.rows[r].0);
+            if r < self.grps.len() {
+                self.grps[r].pos = top.to_pos2();
+            }
+            if collapsed[r] {
+                continue; // members keep where they were, for when the epic opens again
+            }
+            for &e in members {
+                self.ents[e].pos = l.centers[e] - top;
+                if column[e].is_none() {
+                    floating[e] = Some(self.ents[e].pos);
+                }
+            }
+        }
+        self.floating = floating;
+        self.timeline = Some(l);
     }
 
     fn group_pos(&self, g: usize, w: Which) -> Pos2 {
@@ -595,6 +716,12 @@ impl Scene {
     }
 
     pub fn group_rect(&self, g: usize, w: Which) -> Rect {
+        if let Some(t) = &self.timeline {
+            // A roadmap epic is a row across all columns.
+            let (y0, y1) = t.rows[g];
+            let top = self.group_pos(g, w).y;
+            return Rect::from_min_max(pos2(0.0, top), pos2(t.width, top + y1 - y0));
+        }
         let st = &self.grps[g];
         if !st.expanded {
             return Rect::from_center_size(self.group_pos(g, w), st.collapsed);
@@ -755,6 +882,9 @@ impl Scene {
 
     /// Re-runs the top-level layout using current sizes but keeps group interiors.
     fn relayout_top_keep_inner(&mut self) {
+        if self.is_roadmap() {
+            return self.layout_timeline_keep();
+        }
         let nodes = self.top_nodes();
         let index: HashMap<NodeRef, usize> =
             nodes.iter().enumerate().map(|(i, &n)| (n, i)).collect();
@@ -781,6 +911,9 @@ impl Scene {
     }
 
     fn resolve_inner(&mut self, g: usize, pinned: Option<usize>) {
+        if self.is_roadmap() {
+            return; // rows are laid out as a whole, in `resolve_top`
+        }
         let members = &self.grouping.groups[g].members;
         let mut pos: Vec<Pos2> = members.iter().map(|&e| self.ents[e].pos).collect();
         let sizes: Vec<Vec2> = members.iter().map(|&e| self.entity_size(e)).collect();
@@ -793,6 +926,10 @@ impl Scene {
 
     /// Removes top-level overlaps, keeping `pinned` in place. Returns the nodes that moved.
     fn resolve_top(&mut self, pinned: Option<NodeRef>) -> Vec<(NodeRef, Pos2, Pos2)> {
+        if self.is_roadmap() {
+            self.layout_timeline_keep();
+            return Vec::new();
+        }
         let nodes = self.top_nodes();
         let rects: Vec<Rect> = nodes
             .iter()
@@ -838,7 +975,10 @@ impl Scene {
                 .entities
                 .iter()
                 .zip(&self.ents)
-                .map(|(e, s)| {
+                .enumerate()
+                // Roadmaps: planned tickets sit in their cell; only open ones have a place to keep.
+                .filter(|(i, _)| !self.is_roadmap() || self.column_of(*i).is_none())
+                .map(|(_, (e, s))| {
                     (
                         e.id.clone(),
                         SavedNode {
@@ -854,6 +994,8 @@ impl Scene {
             fields_hidden: !self.fields_visible,
             panels_hidden: false,
             tags: Vec::new(),
+            milestone: None,
+            focus_open: false,
         }
     }
 }
@@ -867,6 +1009,18 @@ pub fn group_tags(d: &Diagram, members: &[usize]) -> Vec<usize> {
     v.sort_unstable();
     v.dedup();
     v
+}
+
+/// A roadmap ticket: type badge and title (wrapped), then tag chips and rating marks.
+fn ticket_geom(e: &crate::model::Entity, m: &dyn Measure) -> EntityGeom {
+    let wrap = timeline::TICKET_W - 2.0 * PAD - TICKET_BADGE;
+    let title_h = m.wrapped_height(e.display_name(), Font::Name, wrap * 0.93);
+    let size = vec2(timeline::TICKET_W, PAD + title_h + 6.0 + TICKET_LINE + PAD * 0.6);
+    let desc_h = match &e.description {
+        Some(d) => m.rich_height(d, (DESC_W - 2.0 * PAD) * 0.93) + 2.0 * DESC_PAD,
+        None => 0.0,
+    };
+    EntityGeom { collapsed: size, expanded: size, desc_h, ..Default::default() }
 }
 
 fn entity_geom(e: &crate::model::Entity, d: Option<&EntityDiff>, m: &dyn Measure) -> EntityGeom {
@@ -1187,6 +1341,47 @@ string name }
         assert!(no_top_overlap(&s));
     }
 
+    const ROADMAP: &str = "flowchart LR\n%% milestone m1\nsubgraph E[\"Epic\"]\na\nb\nend\nc\n%% ticket a: plan=m1\n";
+
+    #[test]
+    fn roadmap_scene_uses_the_timeline() {
+        let d = crate::flowchart::parse(ROADMAP);
+        let s = Scene::new(d, GroupingMode::File, None, &CharMeasure);
+        assert!(s.is_roadmap());
+        let t = s.timeline.as_ref().unwrap();
+        assert_eq!(t.rows.len(), 2, "Epic + Ungrouped");
+        let a = s.diagram.entity_index("a").unwrap();
+        assert_eq!(s.column_of(a), Some(0));
+        let r = s.entity_rect(a, Which::Target);
+        assert!(r.center().x > t.columns[0] && r.center().x < t.columns[1]);
+        let g = s.group_rect(0, Which::Target);
+        assert!(g.width() >= t.width - 1.0, "an expanded epic row spans all columns");
+    }
+
+    #[test]
+    fn drop_column_reads_the_tickets_position() {
+        let mut s = Scene::new(crate::flowchart::parse("flowchart LR\n%% milestone m1\n%% milestone m2\na\n%% ticket a: plan=m1\n"), GroupingMode::File, None, &CharMeasure);
+        assert_eq!(s.drop_column(0), Some(0));
+        s.drag(NodeRef::Entity(0), vec2(crate::timeline::COL_W, 0.0));
+        assert_eq!(s.drop_column(0), Some(1));
+        s.drag(NodeRef::Entity(0), vec2(crate::timeline::COL_W * 2.0, 0.0));
+        assert_eq!(s.drop_column(0), None, "open area");
+    }
+
+    #[test]
+    fn roadmap_drag_rules() {
+        let mut s = Scene::new(crate::flowchart::parse(ROADMAP), GroupingMode::File, None, &CharMeasure);
+        let (a, b) = (s.diagram.entity_index("a").unwrap(), s.diagram.entity_index("b").unwrap());
+        let cell = s.entity_rect(a, Which::Target).center();
+        s.drag(NodeRef::Entity(a), vec2(400.0, 0.0));
+        s.drag_finished(NodeRef::Entity(a));
+        assert_eq!(s.entity_rect(a, Which::Target).center(), cell, "planned tickets go back to their cell");
+        let before = s.entity_rect(b, Which::Target).center();
+        s.drag(NodeRef::Entity(b), vec2(300.0, 5.0));
+        s.drag_finished(NodeRef::Entity(b));
+        assert_eq!(s.entity_rect(b, Which::Target).center(), before + vec2(300.0, 5.0), "floating tickets stay where dropped");
+    }
+
     #[test]
     fn fields_master_switch_hides_and_restores() {
         let mut s = scene();
@@ -1203,5 +1398,35 @@ string name }
         assert_eq!(s.entity_size(0), open);
         let s2 = Scene::new(parse(SRC), GroupingMode::File, Some(&saved), &CharMeasure);
         assert!(!s2.fields_visible && s2.ents[0].show_fields);
+    }
+
+    #[test]
+    fn collapsing_and_expanding_an_epic_keeps_floating_positions() {
+        let src = "flowchart LR\n%% milestone m1\nsubgraph E[\"Epic\"]\na\nb\nc\nend\n%% ticket a: plan=m1\n";
+        let mut s = Scene::new(crate::flowchart::parse(src), GroupingMode::File, None, &CharMeasure);
+        let b = s.diagram.entity_index("b").unwrap();
+        s.drag(NodeRef::Entity(b), vec2(150.0, 40.0));
+        s.drag_finished(NodeRef::Entity(b));
+        let before = s.entity_rect(b, Which::Target).center();
+        s.set_group_expanded(0, false);
+        s.set_group_expanded(0, true);
+        assert_eq!(s.entity_rect(b, Which::Target).center(), before);
+        let row = s.group_rect(0, Which::Target);
+        let c = s.diagram.entity_index("c").unwrap();
+        for e in [b, c] {
+            assert!(s.entity_rect(e, Which::Target).min.y >= row.min.y + crate::timeline::ROW_HEADER_H - 0.5, "below the epic's header");
+        }
+    }
+
+    #[test]
+    fn a_ticket_unplanned_in_the_file_leaves_its_old_column() {
+        let planned = "flowchart LR\n%% milestone m1\na\nb\n%% ticket a: plan=m1\n";
+        let s = Scene::new(crate::flowchart::parse(planned), GroupingMode::File, None, &CharMeasure);
+        let saved = s.to_saved([0.0, 0.0, 1.0]);
+        let unplanned = "flowchart LR\n%% milestone m1\na\nb\n";
+        let s2 = Scene::new(crate::flowchart::parse(unplanned), GroupingMode::File, Some(&saved), &CharMeasure);
+        let a = s2.diagram.entity_index("a").unwrap();
+        let open = s2.timeline.as_ref().unwrap().columns[1];
+        assert!(s2.entity_rect(a, Which::Target).center().x > open, "floats in the open area, not in m1");
     }
 }

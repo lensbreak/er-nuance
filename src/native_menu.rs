@@ -28,6 +28,11 @@ pub struct MenuState {
     pub descriptions: bool,
     pub panels_hidden: bool,
     pub mode: Option<GroupingMode>,
+    /// A roadmap is shown: grouping and diff do not apply.
+    pub roadmap: bool,
+    /// A single diagram (not a comparison): can be edited and saved.
+    pub editable: bool,
+    pub focus_open: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -35,6 +40,7 @@ enum Check {
     Fields,
     Descriptions,
     PanelsHidden,
+    FocusOpen,
     Mode(GroupingMode),
 }
 
@@ -42,8 +48,18 @@ enum Check {
 enum Needs {
     Always,
     Scene,
+    /// An ER diagram is shown.
+    ErScene,
+    Roadmap,
+    /// A single diagram, which can be edited.
+    Editable,
+    /// A single ER diagram, which can be edited.
+    ErEditable,
+    /// A file that can be compared (not a roadmap).
+    Comparable,
+    /// A file in git that can be compared (not a roadmap).
+    ComparableGit,
     File,
-    Git,
     Diff,
     Descriptions,
 }
@@ -102,8 +118,20 @@ impl NativeMenu {
             .ok()?;
         file.append(&m.item("Load Example", None, Action::LoadExample, Needs::Always))
             .ok()?;
+        file.append(&m.item("Load Roadmap Example", None, Action::LoadRoadmapExample, Needs::Always))
+            .ok()?;
+        file.append(&m.item("Save As…", cmd(Code::KeyS), Action::SaveAs, Needs::Editable))
+            .ok()?;
         file.append(&PredefinedMenuItem::separator()).ok()?;
         file.append(&PredefinedMenuItem::close_window(None)).ok()?;
+
+        // No key equivalents: ⌘Z in a text field must stay the field's own undo; the app handles
+        // ⌘Z / ⌘⇧Z itself when no text field has focus.
+        let edit = Submenu::new("Edit", true);
+        edit.append(&m.item("Undo  (⌘Z)", None, Action::Undo, Needs::Editable)).ok()?;
+        edit.append(&m.item("Redo  (⇧⌘Z)", None, Action::Redo, Needs::Editable)).ok()?;
+        edit.append(&PredefinedMenuItem::separator()).ok()?;
+        edit.append(&m.item("Add Entity…", None, Action::AddEntity, Needs::ErEditable)).ok()?;
 
         let view = Submenu::new("View", true);
         view.append(&m.item(
@@ -125,7 +153,14 @@ impl NativeMenu {
             "Show Fields  (⇧F)",
             Check::Fields,
             Action::ToggleFieldsVisible,
-            Needs::Scene,
+            Needs::ErScene,
+        ))
+        .ok()?;
+        view.append(&m.check(
+            "Focus: Open Tickets  (O)",
+            Check::FocusOpen,
+            Action::ToggleFocusOpen,
+            Needs::Roadmap,
         ))
         .ok()?;
         view.append(&m.check(
@@ -167,13 +202,13 @@ impl NativeMenu {
 
         let compare = Submenu::new("Compare", true);
         compare
-            .append(&m.item("Compare with HEAD", None, Action::CompareHead, Needs::Git))
+            .append(&m.item("Compare with HEAD", None, Action::CompareHead, Needs::ComparableGit))
             .ok()?;
         compare
-            .append(&m.item("Compare with Commit…", None, Action::PickCommit, Needs::Git))
+            .append(&m.item("Compare with Commit…", None, Action::PickCommit, Needs::ComparableGit))
             .ok()?;
         compare
-            .append(&m.item("Compare with File…", None, Action::CompareFile, Needs::File))
+            .append(&m.item("Compare with File…", None, Action::CompareFile, Needs::Comparable))
             .ok()?;
         compare.append(&PredefinedMenuItem::separator()).ok()?;
         compare
@@ -203,7 +238,7 @@ impl NativeMenu {
                     mode.label(),
                     Check::Mode(mode),
                     Action::Mode(mode),
-                    Needs::Scene,
+                    Needs::ErScene,
                 ))
                 .ok()?;
         }
@@ -232,7 +267,7 @@ impl NativeMenu {
             .ok()?;
 
         m._menu
-            .append_items(&[&app, &file, &view, &compare, &grouping, &window, &help])
+            .append_items(&[&app, &file, &edit, &view, &compare, &grouping, &window, &help])
             .ok()?;
         m._menu.init_for_nsapp();
         window.set_as_windows_menu_for_nsapp();
@@ -276,8 +311,13 @@ impl NativeMenu {
         let ok = |n: Needs| match n {
             Needs::Always => true,
             Needs::Scene => st.has_scene,
+            Needs::ErScene => st.has_scene && !st.roadmap,
+            Needs::Roadmap => st.roadmap,
+            Needs::Editable => st.editable,
+            Needs::ErEditable => st.editable && !st.roadmap,
+            Needs::Comparable => st.has_scene && !st.roadmap,
+            Needs::ComparableGit => st.has_git && !st.roadmap,
             Needs::File => st.has_file,
-            Needs::Git => st.has_git,
             Needs::Diff => st.in_diff,
             Needs::Descriptions => st.has_descriptions,
         };
@@ -290,6 +330,7 @@ impl NativeMenu {
                 Check::Fields => st.fields,
                 Check::Descriptions => st.descriptions,
                 Check::PanelsHidden => st.panels_hidden,
+                Check::FocusOpen => st.focus_open,
                 Check::Mode(m) => st.mode == Some(*m),
             });
         }

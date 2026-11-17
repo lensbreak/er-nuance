@@ -1,0 +1,90 @@
+flowchart LR
+  %% Roadmap example: a made-up notes app. Open in ER Nuance for the time-axis view.
+  %% milestone v2.0
+  %% milestone v2.1
+  %% milestone v2.2
+
+  quick_capture["Quick capture from the menu bar"]
+
+  subgraph editor["Editor"]
+    markdown_tables["Markdown tables"]
+    slash_commands["Slash commands"]
+    wysiwyg["WYSIWYG mode"]
+    plain_markdown["Keep notes as plain Markdown files"]
+  end
+
+  subgraph sync["Sync"]
+    sync_engine["New sync engine"]
+    offline_mode["Offline editing"]
+    conflict_view["Conflict resolution view"]
+  end
+
+  subgraph sharing["Sharing"]
+    share_links["Share a note by link"]
+    comments["Comments on shared notes"]
+    live_cursors["Live cursors"]
+  end
+
+  subgraph search["Search"]
+    full_text["Full-text search"]
+    semantic_search["Semantic search"]
+  end
+
+  subgraph mobile["Mobile"]
+    ios_app["iOS app"]
+    android_app["Android app"]
+    widgets["Home screen widgets"]
+  end
+
+  subgraph billing["Billing"]
+    team_plans["Team plans"]
+    usage_limits["Usage limits for the free plan"]
+  end
+
+  subgraph platform["Platform"]
+    public_api["Public API"]
+    webhooks["Webhooks"]
+    e2e_encryption["End-to-end encryption"]
+  end
+
+  sync_engine --> offline_mode
+  sync_engine --> conflict_view
+  sync_engine -->|same document model| live_cursors
+  share_links --> comments
+  comments --> live_cursors
+  share_links -->|seats share notes| team_plans
+  full_text --> semantic_search
+  ios_app --> widgets
+  public_api --> webhooks
+  wysiwyg -.-|two editors to maintain| plain_markdown
+  e2e_encryption -.-|the server cannot read notes| semantic_search
+
+  %% ticket quick_capture: #desktop value=high complexity=low
+  %% ticket markdown_tables: #editor plan=v2.0 value=high complexity=low
+  %% ticket slash_commands: #editor plan=v2.1
+  %% ticket wysiwyg: #editor plan=v2.2 value=high complexity=high debt=higher
+  %% ticket plain_markdown: spike #editor plan=no
+  %% ticket sync_engine: #sync plan=v2.0 complexity=high debt=lower
+  %% ticket offline_mode: #sync #mobile plan=v2.1
+  %% ticket conflict_view: bug #sync plan=v2.1
+  %% ticket share_links: #web plan=v2.1 value=high
+  %% ticket comments: #web plan=v2.2
+  %% ticket live_cursors: #web complexity=high
+  %% ticket full_text: #search plan=v2.0
+  %% ticket semantic_search: spike #search
+  %% ticket ios_app: #mobile plan=v2.1
+  %% ticket android_app: #mobile
+  %% ticket widgets: #mobile
+  %% ticket team_plans: #billing plan=v2.2 value=high
+  %% ticket usage_limits: task #billing
+  %% ticket public_api: #platform plan=v2.2
+  %% ticket webhooks: #platform
+  %% ticket e2e_encryption: #platform complexity=high
+
+  %% describe sync_engine: One document model for desktop, web and mobile, so edits merge instead of overwriting.
+  %% describe conflict_view: Today the last write wins and the other edit is lost.
+  %% describe plain_markdown: Users asked to keep their notes as files they own. Dropped: it rules out rich blocks.
+  %% describe semantic_search: Find notes by meaning, not only by words.
+
+  %% risk sync_engine: Migrating existing notes must not lose data
+  %% risk search: Semantic search needs the server to read notes

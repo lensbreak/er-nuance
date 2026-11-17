@@ -5,6 +5,8 @@ mod canvas;
 #[cfg(not(target_arch = "wasm32"))]
 mod cli;
 mod diff;
+mod editor;
+mod flowchart;
 mod grouping;
 mod layout;
 mod mermaid;
@@ -15,8 +17,12 @@ mod palette;
 mod persist;
 mod picker;
 mod richtext;
+mod roadmap;
+mod er_edit;
+mod roadmap_edit;
 mod scene;
 mod source;
+mod timeline;
 mod vcs;
 
 #[cfg(not(target_arch = "wasm32"))]

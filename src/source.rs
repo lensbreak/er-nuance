@@ -27,6 +27,13 @@ impl Side {
         }
     }
 
+    pub fn roadmap_example() -> Self {
+        Self::Text {
+            name: "roadmap.mmd".into(),
+            text: include_str!("../examples/roadmap.mmd").into(),
+        }
+    }
+
     pub fn example() -> Self {
         Self::Text {
             name: "commerce.mmd".into(),
@@ -124,7 +131,7 @@ impl Source {
 
     /// Reads and parses: the diagram (merged, in diff mode), the diff marks, a title.
     pub fn read(&self) -> Result<(Diagram, Option<DiffMarks>, String), String> {
-        let parse = |text: &str| mermaid::parse(&mermaid::extract_er_source(text));
+        let parse = mermaid::parse_any;
         match self {
             Self::View(s) => {
                 let text = s
@@ -141,7 +148,11 @@ impl Source {
                     s.read()
                         .map(|t| t.as_deref().map(parse).unwrap_or_default())
                 };
-                let r = diff::diff(&side(old)?, &side(new)?);
+                let (old_d, new_d) = (side(old)?, side(new)?);
+                if old_d.is_roadmap() || new_d.is_roadmap() {
+                    return Err("diff mode does not support roadmaps yet".into());
+                }
+                let r = diff::diff(&old_d, &new_d);
                 let place = new
                     .path()
                     .map_or_else(|| new.label(), |p| p.display().to_string());
@@ -154,6 +165,13 @@ impl Source {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn diff_refuses_roadmaps() {
+        let a = Side::Text { name: "a.mmd".into(), text: "flowchart LR\na --> b\n".into() };
+        let err = Source::Diff { old: a.clone(), new: a }.read().unwrap_err();
+        assert!(err.contains("does not support roadmaps"), "{err}");
+    }
+
     use super::*;
 
     #[test]

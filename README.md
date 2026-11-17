@@ -169,6 +169,78 @@ In the app, the **Compare** menu (and the command palette) offers *Compare with 
 with commit…* (the commits that touched the file) and *Compare with file…*. Diff mode uses the
 file's saved layout but never writes it.
 
+## Roadmaps
+
+![Roadmap view: milestone columns, epic rows, tickets planned in v2.1 and open tickets floating on the right](docs/screenshots/roadmap.png)
+
+The same app also shows **roadmaps**: tickets (stories, spikes, bugs, …) in epics, with
+dependencies between them, planned into milestones. A roadmap is a Mermaid `flowchart`, so it still
+renders as a plain diagram anywhere; the roadmap details are in `%%` lines:
+
+```mermaid
+flowchart LR
+  %% milestone v1.11.0
+  %% milestone v1.12.0
+  subgraph editor["Editor"]
+    slash["Slash commands"]
+    tables["Markdown tables"]
+    wysiwyg["WYSIWYG mode"]
+  end
+  slash -->|same syntax| tables
+  wysiwyg -.- slash
+  %% ticket slash: story #editor plan=v1.11.0 value=high complexity=low debt=lower
+  %% ticket wysiwyg: story #editor plan=no
+  %% risk editor: Conflicts with slash commands
+  %% describe tables: The syntax is already defined.
+```
+
+- Epics are `subgraph`s, tickets are nodes. `a --> b` means *b needs a*; `a -.- b` means a and b
+  conflict. `|label|` labels either.
+- `plan=<milestone>` plans a ticket, `plan=no` means won't do; without it a ticket is undecided.
+  `value`, `complexity` (`low`/`high`) and `debt` (`lower`/`higher`) rate it; `#tags` work as for ER.
+- Time runs left to right: one column per milestone, then an open area. Planned tickets sit in their
+  epic's row and milestone's column; open ones float (dashed border) and can be dragged.
+- Won't-do tickets are muted, and so is everything that depends on them. Dependencies on later or
+  undecided work are flagged in red / amber and listed under **Issues** (N / Shift+N).
+- Select a milestone in the left panel to light up everything planned up to and including it.
+  **O** highlights the open tickets. *Load roadmap example* shows `examples/roadmap.mmd`.
+
+### Editing roadmaps
+
+Edits are written straight into the file, so it stays the single source of truth; only the
+`%% ticket`, `%% milestone` and single-edge lines are touched, everything else stays as it was.
+Pasted diagrams, the example and the web version keep edits in memory (`•` in the window title)
+until you *Save as…* (⌘S; a download in the browser).
+
+- **Plan:** select a milestone and press **W**, use the right-click menu (*Will do in ▸*, *Won't do*,
+  *Undecided*; on an epic it applies to all its tickets), the buttons in the details panel, or drag
+  a ticket into another milestone's column (into the open area: undecided). Planning a ticket
+  switches the tickets it conflicts with to won't do.
+- **Rate:** value, complexity and debt buttons in the details panel.
+- **Dependencies:** **Shift**-drag from the prerequisite to the dependent ticket; **Alt/Option**-drag
+  adds a conflict. Click an edge to select it, double-click to edit its label, **Delete** to remove
+  it. Edges written together with others on one line (`a --> b --> c`) are edited in the file.
+- **Milestones:** *+ Add milestone*, rename (*Aa* or double-click), reorder (↑ ↓) and remove (×) in
+  the left panel. Renaming updates every `plan=`; removing one that has tickets asks first.
+- **Undo / redo:** ⌘Z / ⌘⇧Z (Ctrl+Z / Ctrl+Y); an edit and everything it triggered is one step.
+  Undo is refused when the file was changed elsewhere in the meantime.
+
+### Editing ER diagrams
+
+The same rules apply: edits go straight into the file (or stay in memory until *Save as…*), only
+the lines an edit is about are rewritten, and ⌘Z / ⌘⇧Z undo and redo.
+
+- **Entities:** *Add entity…* (Edit menu or ⌘K), rename (*Aa* next to the name; every line that
+  names it is updated and the box keeps its place) and *Delete entity…* in the details panel or
+  the right-click menu. Entities only named by deleted relationships stay, as a line of their own.
+- **Descriptions and tags:** *Edit description* in the details panel writes the `%% describe` lines.
+- **Fields:** *+ Add field*, and per field ↑ ↓ (move), *Aa* (type, name, PK / FK / UK, comment) and
+  × (delete). A field written on one line with its block's braces (`A { int x }`) is edited in the
+  file.
+- **Relationships:** **Shift**-drag from one entity to another adds one and opens its editor
+  (cardinality of each end, dashed, label). Click an edge to select it, double-click (or *Aa* in the
+  details panel) to edit, **Delete** to remove it.
+
 ## Navigation
 
 | Key / mouse | Action |
@@ -187,7 +259,12 @@ file's saved layout but never writes it.
 | D | show / hide descriptions in boxes (only when zoomed in) |
 | P | hide / show both side panels |
 | L | re-layout from scratch |
-| N / Shift+N | diff mode: next / previous change |
+| N / Shift+N | diff mode: next / previous change · roadmap: next / previous issue |
+| O | roadmap: highlight open tickets |
+| W | roadmap: will do in the selected milestone |
+| Shift-drag / Alt-drag | roadmap: add a dependency / a conflict · ER: Shift adds a relationship |
+| click / double-click edge, Delete | select / edit / remove it (editable diagrams) |
+| ⌘Z / ⌘⇧Z, ⌘S | undo / redo an edit, save as… |
 | drag box / background | move it (others make room) / pan |
 | scroll, pinch or ⌘-scroll | pan, zoom |
 

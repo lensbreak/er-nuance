@@ -10,13 +10,31 @@
 
 use crate::model::{Attribute, Cardinality, Diagram, GroupDef, Relationship};
 
-/// If `src` is Markdown, returns the concatenated ```` ```mermaid ```` blocks that contain an
-/// `erDiagram`; otherwise returns `src` unchanged.
-pub fn extract_er_source(src: &str) -> String {
+/// Parses either kind of diagram: a roadmap (`flowchart` / `graph`) or an ER diagram. The first
+/// line that starts with a diagram keyword decides.
+pub fn parse_any(text: &str) -> Diagram {
+    let src = extract_source(text);
+    match diagram_keyword(&src) {
+        Some("flowchart" | "graph") => crate::flowchart::parse(&src),
+        // The ER parser finds the diagram blocks itself, keeping file line numbers.
+        _ => parse(text),
+    }
+}
+
+const KEYWORDS: [&str; 3] = ["erDiagram", "flowchart", "graph"];
+
+fn diagram_keyword(src: &str) -> Option<&'static str> {
+    src.lines().find_map(|l| KEYWORDS.iter().copied().find(|k| l.trim_start().starts_with(k)))
+}
+
+/// If `src` is Markdown, returns its ```` ```mermaid ```` blocks of the kind the first one decides:
+/// all `erDiagram` blocks, concatenated, or the first `flowchart` / `graph` block. Otherwise returns
+/// `src` unchanged.
+pub fn extract_source(src: &str) -> String {
     if !src.contains("```") {
         return src.to_owned();
     }
-    let mut out = String::new();
+    let mut blocks: Vec<String> = Vec::new();
     let mut block: Option<String> = None;
     for line in src.lines() {
         let t = line.trim();
@@ -26,9 +44,7 @@ pub fn extract_er_source(src: &str) -> String {
             }
             None => {}
             Some(b) if t.starts_with("```") => {
-                if b.lines().any(|l| l.trim_start().starts_with("erDiagram")) {
-                    out.push_str(b);
-                }
+                blocks.push(std::mem::take(b));
                 block = None;
             }
             Some(b) => {
@@ -37,12 +53,74 @@ pub fn extract_er_source(src: &str) -> String {
             }
         }
     }
-    if out.is_empty() { src.to_owned() } else { out }
+    let er = |b: &String| diagram_keyword(b) == Some("erDiagram");
+    match blocks.iter().find(|b| diagram_keyword(b).is_some()) {
+        None => src.to_owned(),
+        Some(first) if er(first) => blocks.iter().filter(|b| er(b)).map(String::as_str).collect(),
+        Some(first) => first.clone(),
+    }
+}
+
+/// The 0-based content line ranges of the ```` ```mermaid ```` blocks of `text`, in order.
+fn fenced_blocks(lines: &[&str]) -> Vec<std::ops::Range<usize>> {
+    let mut start: Option<usize> = None;
+    let mut blocks = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        match start {
+            None if t.starts_with("```") && t[3..].trim().eq_ignore_ascii_case("mermaid") => start = Some(i + 1),
+            None => {}
+            Some(s) if t.starts_with("```") => {
+                blocks.push(s..i);
+                start = None;
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some(s) = start {
+        blocks.push(s..lines.len());
+    }
+    blocks
+}
+
+fn block_keyword(lines: &[&str], r: &std::ops::Range<usize>) -> Option<&'static str> {
+    diagram_keyword(&lines[r.clone()].join("\n"))
+}
+
+/// The 0-based line range of the roadmap source inside `text`: the content lines of the first
+/// ```` ```mermaid ```` block whose diagram is a `flowchart` / `graph`, or all lines without fences.
+/// `extract_source` returns exactly these lines for a roadmap.
+pub fn diagram_lines(text: &str) -> std::ops::Range<usize> {
+    let lines: Vec<&str> = text.lines().collect();
+    if !text.contains("```") {
+        return 0..lines.len();
+    }
+    let blocks = fenced_blocks(&lines);
+    match blocks.iter().find(|r| block_keyword(&lines, r).is_some()) {
+        Some(r) if block_keyword(&lines, r) != Some("erDiagram") => r.clone(),
+        _ => 0..lines.len(),
+    }
+}
+
+/// The 0-based line ranges of the ER diagram inside `text`: every ```` ```mermaid ```` block whose
+/// diagram is an `erDiagram`, in order (the blocks `extract_source` concatenates), or all lines
+/// when there are no such blocks.
+#[allow(clippy::single_range_in_vec_init)]
+pub fn er_blocks(text: &str) -> Vec<std::ops::Range<usize>> {
+    let lines: Vec<&str> = text.lines().collect();
+    if !text.contains("```") {
+        return vec![0..lines.len()];
+    }
+    let er: Vec<_> = fenced_blocks(&lines)
+        .into_iter()
+        .filter(|r| block_keyword(&lines, r) == Some("erDiagram"))
+        .collect();
+    if er.is_empty() { vec![0..lines.len()] } else { er }
 }
 
 /// Takes the `#TAG` words out of a description line: `#` then a letter or `_`, then letters,
 /// digits, `_` or `-`, as a whole word (trailing `.,;:` allowed). `C#` and `#3` are not tags.
-fn split_tags(text: &str) -> (Vec<String>, String) {
+pub(crate) fn split_tags(text: &str) -> (Vec<String>, String) {
     let tag = |w: &str| {
         let t = w.strip_prefix('#')?.trim_end_matches(['.', ',', ';', ':']);
         let mut cs = t.chars();
@@ -64,126 +142,237 @@ fn split_tags(text: &str) -> (Vec<String>, String) {
     (tags, rest.join(" "))
 }
 
-pub fn parse(src: &str) -> Diagram {
-    let mut d = Diagram::default();
-    let mut current: Option<usize> = None;
-    let mut descriptions: Vec<(String, String)> = Vec::new();
+/// What one line of an ER diagram is (see [`scan`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Item {
+    /// The `erDiagram` line.
+    Erd,
+    /// `ID {`, `ID { … }`, `ID { field`: an entity block starts (and `closes` on the same line).
+    Header {
+        id: String,
+        label: Option<String>,
+        inline: Option<Attribute>,
+        closes: bool,
+    },
+    /// A field line in a block; `closes` when the line also ends the block (`int x }`).
+    Field {
+        id: String,
+        attr: Attribute,
+        closes: bool,
+    },
+    /// A line that only closes a block: `}`.
+    Close,
+    /// A bare entity declaration.
+    Bare { id: String, label: Option<String> },
+    /// A relationship; `a_tok` / `b_tok` are the entity references as written.
+    Rel {
+        a: String,
+        b: String,
+        a_tok: String,
+        b_tok: String,
+        la: Option<String>,
+        lb: Option<String>,
+        card_a: Cardinality,
+        card_b: Cardinality,
+        identifying: bool,
+        label: String,
+    },
+    /// `%% describe ID: text`.
+    Describe { id: String, text: String },
+    /// `%% group Name: A, B`.
+    Group { name: String, members: Vec<String> },
+    /// Blank lines, comments, front matter, keywords the navigator ignores.
+    Skip,
+    /// A line that could not be read: the warning.
+    Bad(String),
+    /// A line in a block that could not be read but ends the block (`bad }`): the warning.
+    BadClose(String),
+}
+
+/// A line of the text (0-based, in the whole text) and what it is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scanned {
+    pub line: usize,
+    pub item: Item,
+}
+
+/// Classifies every line of the ER diagram blocks of `text` (see [`er_blocks`]), in order. The
+/// n-th `Rel` is the n-th relationship of [`parse`]; the fields of an entity come in the order of
+/// its attributes.
+pub fn scan(text: &str) -> Vec<Scanned> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    let mut current: Option<String> = None;
     let mut front_matter = false;
     let mut seen_content = false;
+    for block in er_blocks(text) {
+        for no in block {
+            let item = scan_line(lines[no], no + 1, &mut current, &mut front_matter, &mut seen_content);
+            out.push(Scanned { line: no, item });
+        }
+    }
+    if current.is_some() {
+        out.push(Scanned {
+            line: lines.len(),
+            item: Item::Bad("unterminated entity block at end of file".to_owned()),
+        });
+    }
+    out
+}
 
-    for (no, raw) in src.lines().enumerate() {
-        let line = raw.trim();
-        let lineno = no + 1;
-        if line.is_empty() {
-            continue;
-        }
-        if line == "---" && (front_matter || !seen_content) {
-            front_matter = !front_matter;
-            continue;
-        }
-        seen_content = true;
-        if front_matter {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("%%") {
-            let rest = rest.trim();
-            match directive(rest, "describe") {
-                Some(body) => match body.split_once(':') {
-                    Some((id, text)) => {
-                        descriptions.push((unquote(id.trim()).to_owned(), text.trim().to_owned()))
-                    }
-                    None => d
-                        .warnings
-                        .push(format!("line {lineno}: describe directive without `:`")),
+fn scan_line(
+    raw: &str,
+    lineno: usize,
+    current: &mut Option<String>,
+    front_matter: &mut bool,
+    seen_content: &mut bool,
+) -> Item {
+    let line = raw.trim();
+    if line.is_empty() {
+        return Item::Skip;
+    }
+    if line == "---" && (*front_matter || !*seen_content) {
+        *front_matter = !*front_matter;
+        return Item::Skip;
+    }
+    *seen_content = true;
+    if *front_matter {
+        return Item::Skip;
+    }
+    if let Some(rest) = line.strip_prefix("%%") {
+        let rest = rest.trim();
+        if let Some(body) = directive(rest, "describe") {
+            return match body.split_once(':') {
+                Some((id, text)) => Item::Describe {
+                    id: unquote(id.trim()).to_owned(),
+                    text: text.trim().to_owned(),
                 },
-                None => parse_directive(&mut d, rest),
-            }
-            continue;
-        }
-
-        if let Some(e) = current {
-            let (content, closes) = match line.strip_suffix('}') {
-                Some(c) => (c.trim(), true),
-                None => (line, false),
+                None => Item::Bad(format!("line {lineno}: describe directive without `:`")),
             };
-            if !content.is_empty() {
-                match parse_attribute(content) {
-                    Some(a) => d.entities[e].attributes.push(a),
-                    None => d
-                        .warnings
-                        .push(format!("line {lineno}: cannot parse attribute `{content}`")),
-                }
-            }
-            if closes {
-                current = None;
-            }
-            continue;
         }
+        let Some(group) = directive(rest, "group") else {
+            return Item::Skip;
+        };
+        let Some((name, members)) = group.split_once(':') else {
+            return Item::Bad(format!("group directive without `:` — `{rest}`"));
+        };
+        return Item::Group {
+            name: unquote(name.trim()).to_owned(),
+            members: members
+                .split(',')
+                .map(|m| unquote(m.trim()).to_owned())
+                .filter(|m| !m.is_empty())
+                .collect(),
+        };
+    }
 
-        let first_word = line.split_whitespace().next().unwrap_or("");
-        if first_word.starts_with("erDiagram") {
-            continue;
+    if let Some(id) = current.clone() {
+        let (content, closes) = match line.strip_suffix('}') {
+            Some(c) => (c.trim(), true),
+            None => (line, false),
+        };
+        if closes {
+            *current = None;
         }
-        if matches!(
-            first_word,
-            "direction" | "title" | "accTitle" | "accDescr" | "classDef" | "class" | "style"
-        ) || first_word.starts_with("accTitle:")
-            || first_word.starts_with("accDescr:")
-            || first_word.starts_with("title:")
-        {
-            continue;
+        if content.is_empty() {
+            return if closes { Item::Close } else { Item::Skip };
         }
+        let warning = format!("line {lineno}: cannot parse attribute `{content}`");
+        return match parse_attribute(content) {
+            Some(attr) => Item::Field { id, attr, closes },
+            None if closes => Item::BadClose(warning),
+            None => Item::Bad(warning),
+        };
+    }
 
-        if parse_relationship(&mut d, line) {
-            continue;
-        }
+    let first_word = line.split_whitespace().next().unwrap_or("");
+    if first_word.starts_with("erDiagram") {
+        return Item::Erd;
+    }
+    if matches!(
+        first_word,
+        "direction" | "title" | "accTitle" | "accDescr" | "classDef" | "class" | "style"
+    ) || first_word.starts_with("accTitle:")
+        || first_word.starts_with("accDescr:")
+        || first_word.starts_with("title:")
+    {
+        return Item::Skip;
+    }
 
-        if let Some(brace) = find_outside_quotes(line, '{') {
-            let head = line[..brace].trim();
-            let tail = line[brace + 1..].trim();
-            let Some((id, label)) = parse_entity_ref(head) else {
-                d.warnings
-                    .push(format!("line {lineno}: cannot parse entity `{head}`"));
-                continue;
-            };
-            let e = d.ensure_entity(&id);
-            if label.is_some() {
-                d.entities[e].label = label;
+    if let Some(rel) = relationship_item(line) {
+        return rel;
+    }
+
+    if let Some(brace) = find_outside_quotes(line, '{') {
+        let head = line[..brace].trim();
+        let tail = line[brace + 1..].trim();
+        let Some((id, label)) = parse_entity_ref(head) else {
+            return Item::Bad(format!("line {lineno}: cannot parse entity `{head}`"));
+        };
+        let (inner, closes) = match tail.strip_suffix('}') {
+            Some(inner) => (inner.trim(), true),
+            None => (tail, false),
+        };
+        let inline = if inner.is_empty() { None } else { parse_attribute(inner) };
+        if !closes {
+            *current = Some(id.clone());
+        }
+        return Item::Header { id, label, inline, closes };
+    }
+
+    let toks = tokenize(line);
+    if toks.len() == 1
+        && let Some((id, label)) = parse_entity_ref(&toks[0])
+    {
+        return Item::Bare { id, label };
+    }
+    Item::Bad(format!("line {lineno}: ignored `{line}`"))
+}
+
+pub fn parse(src: &str) -> Diagram {
+    let mut d = Diagram::default();
+    let mut descriptions: Vec<(String, String)> = Vec::new();
+    let set_label = |d: &mut Diagram, id: &str, label: Option<String>| {
+        let e = d.ensure_entity(id);
+        if label.is_some() {
+            d.entities[e].label = label;
+        }
+        e
+    };
+    for s in scan(src) {
+        match s.item {
+            Item::Erd | Item::Skip | Item::Close => {}
+            Item::Header { id, label, inline, .. } => {
+                let e = set_label(&mut d, &id, label);
+                d.entities[e].attributes.extend(inline);
             }
-            match tail.strip_suffix('}') {
-                Some(inner) => {
-                    let inner = inner.trim();
-                    if !inner.is_empty()
-                        && let Some(a) = parse_attribute(inner)
-                    {
-                        d.entities[e].attributes.push(a);
-                    }
-                }
-                None => {
-                    if !tail.is_empty()
-                        && let Some(a) = parse_attribute(tail)
-                    {
-                        d.entities[e].attributes.push(a);
-                    }
-                    current = Some(e);
-                }
+            Item::Field { id, attr, .. } => {
+                let e = d.ensure_entity(&id);
+                d.entities[e].attributes.push(attr);
             }
-            continue;
-        }
-
-        // A bare entity declaration.
-        let toks = tokenize(line);
-        if toks.len() == 1
-            && let Some((id, label)) = parse_entity_ref(&toks[0])
-        {
-            let e = d.ensure_entity(&id);
-            if label.is_some() {
-                d.entities[e].label = label;
+            Item::Bare { id, label } => {
+                set_label(&mut d, &id, label);
             }
-            continue;
+            Item::Rel { a, b, la, lb, card_a, card_b, identifying, label, .. } => {
+                let a = set_label(&mut d, &a, la);
+                let b = set_label(&mut d, &b, lb);
+                d.relationships.push(Relationship {
+                    a,
+                    b,
+                    card_a,
+                    card_b,
+                    identifying,
+                    label,
+                    kind: crate::model::RelKind::Er,
+                });
+            }
+            Item::Describe { id, text } => descriptions.push((id, text)),
+            Item::Group { name, members } => match d.groups.iter_mut().find(|g| g.name == name) {
+                Some(g) => g.members.extend(members),
+                None => d.groups.push(GroupDef { name, members }),
+            },
+            Item::Bad(w) | Item::BadClose(w) => d.warnings.push(w),
         }
-
-        d.warnings.push(format!("line {lineno}: ignored `{line}`"));
     }
 
     for (id, text) in descriptions {
@@ -209,10 +398,6 @@ pub fn parse(src: &str) -> Diagram {
         }
         desc.push_str(&text);
     }
-    if current.is_some() {
-        d.warnings
-            .push("unterminated entity block at end of file".to_owned());
-    }
     for g in &d.groups {
         for m in &g.members {
             if d.entity_index(m).is_none() {
@@ -225,75 +410,33 @@ pub fn parse(src: &str) -> Diagram {
 }
 
 /// `group …` / `@group …` → the text after the keyword.
-fn directive<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
+pub(crate) fn directive<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
     let text = text.strip_prefix('@').unwrap_or(text);
     text.strip_prefix(keyword)
         .filter(|r| r.starts_with(char::is_whitespace))
 }
 
-fn parse_directive(d: &mut Diagram, text: &str) {
-    let Some(rest) = directive(text, "group") else {
-        return;
-    };
-    let Some((name, members)) = rest.split_once(':') else {
-        d.warnings
-            .push(format!("group directive without `:` — `{text}`"));
-        return;
-    };
-    let name = unquote(name.trim()).to_owned();
-    let members: Vec<String> = members
-        .split(',')
-        .map(|m| unquote(m.trim()).to_owned())
-        .filter(|m| !m.is_empty())
-        .collect();
-    match d.groups.iter_mut().find(|g| g.name == name) {
-        Some(g) => g.members.extend(members),
-        None => d.groups.push(GroupDef { name, members }),
-    }
-}
-
-fn parse_relationship(d: &mut Diagram, line: &str) -> bool {
+/// A relationship line, if `line` is one.
+fn relationship_item(line: &str) -> Option<Item> {
     let (lhs, label) = match find_label_colon(line) {
         Some(i) => (&line[..i], unquote(line[i + 1..].trim()).to_owned()),
         None => (line, String::new()),
     };
     let toks = tokenize(lhs);
     if toks.len() < 3 {
-        return false;
+        return None;
     }
-
-    let parsed = if toks.len() == 3 {
+    let (card_a, identifying, card_b) = if toks.len() == 3 {
         parse_symbolic(&toks[1])
     } else {
         None
     }
-    .or_else(|| parse_words(&toks[1..toks.len() - 1].join(" ")));
-    let Some((card_a, identifying, card_b)) = parsed else {
-        return false;
-    };
-    let (Some((ida, la)), Some((idb, lb))) = (
-        parse_entity_ref(&toks[0]),
-        parse_entity_ref(&toks[toks.len() - 1]),
-    ) else {
-        return false;
-    };
-    let a = d.ensure_entity(&ida);
-    if la.is_some() {
-        d.entities[a].label = la;
-    }
-    let b = d.ensure_entity(&idb);
-    if lb.is_some() {
-        d.entities[b].label = lb;
-    }
-    d.relationships.push(Relationship {
-        a,
-        b,
-        card_a,
-        card_b,
-        identifying,
-        label,
-    });
-    true
+    .or_else(|| parse_words(&toks[1..toks.len() - 1].join(" ")))?;
+    let a_tok = toks[0].clone();
+    let b_tok = toks[toks.len() - 1].clone();
+    let (a, la) = parse_entity_ref(&a_tok)?;
+    let (b, lb) = parse_entity_ref(&b_tok)?;
+    Some(Item::Rel { a, b, a_tok, b_tok, la, lb, card_a, card_b, identifying, label })
 }
 
 /// `||--o{`, `}|..|{`, …
@@ -373,7 +516,7 @@ fn parse_attribute(text: &str) -> Option<Attribute> {
 }
 
 /// `NAME`, `"Name with spaces"`, `p["Person"]`, `p[Person]`, `NAME:::cssClass`.
-fn parse_entity_ref(tok: &str) -> Option<(String, Option<String>)> {
+pub(crate) fn parse_entity_ref(tok: &str) -> Option<(String, Option<String>)> {
     let tok = tok.trim();
     let tok = match tok.find(":::") {
         Some(i) if !tok.starts_with('"') => &tok[..i],
@@ -400,7 +543,7 @@ fn parse_entity_ref(tok: &str) -> Option<(String, Option<String>)> {
 }
 
 /// Whitespace split that keeps quoted sections (including their quotes) together.
-fn tokenize(s: &str) -> Vec<String> {
+pub(crate) fn tokenize(s: &str) -> Vec<String> {
     let mut toks = Vec::new();
     let mut cur = String::new();
     let mut quoted = false;
@@ -422,13 +565,13 @@ fn tokenize(s: &str) -> Vec<String> {
     toks
 }
 
-fn unquote(s: &str) -> &str {
+pub(crate) fn unquote(s: &str) -> &str {
     s.strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
         .unwrap_or(s)
 }
 
-fn find_outside_quotes(s: &str, needle: char) -> Option<usize> {
+pub(crate) fn find_outside_quotes(s: &str, needle: char) -> Option<usize> {
     let mut quoted = false;
     for (i, c) in s.char_indices() {
         if c == '"' {
@@ -441,7 +584,7 @@ fn find_outside_quotes(s: &str, needle: char) -> Option<usize> {
 }
 
 /// The `:` separating a relationship from its label, skipping `:::class` markers.
-fn find_label_colon(s: &str) -> Option<usize> {
+pub(crate) fn find_label_colon(s: &str) -> Option<usize> {
     let b = s.as_bytes();
     let mut quoted = false;
     let mut i = 0;
@@ -464,6 +607,48 @@ fn find_label_colon(s: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn diagram_lines_point_into_the_markdown_block() {
+        let md = "# Plan\n\ntext\n```mermaid\nflowchart LR\na --> b\n```\nmore\n";
+        assert_eq!(super::diagram_lines(md), 4..6);
+        assert_eq!(super::diagram_lines("flowchart LR\na --> b\n"), 0..2);
+    }
+
+    #[test]
+    fn scan_reports_file_lines_across_markdown_blocks() {
+        let md = "# T\n```mermaid\nerDiagram\n  A ||--o{ B : \"x\"\n```\nprose\n```mermaid\nerDiagram\n  C {\n    int id PK\n  }\n```\n";
+        assert_eq!(er_blocks(md), vec![2..4, 7..11]);
+        let items = scan(md);
+        let at = |l: usize| &items.iter().find(|s| s.line == l).unwrap().item;
+        assert!(matches!(at(3), Item::Rel { a_tok, b, .. } if a_tok == "A" && b == "B"));
+        assert!(matches!(at(8), Item::Header { id, .. } if id == "C"));
+        assert!(matches!(at(9), Item::Field { id, attr, closes: false } if id == "C" && attr.name == "id"));
+        assert!(matches!(at(10), Item::Close));
+        assert!(items.iter().all(|s| s.line != 5), "prose is not scanned");
+    }
+
+    #[test]
+    fn scan_marks_one_line_fields() {
+        let items = scan("erDiagram\nA { int x }\nB {\n int y }\n");
+        assert!(matches!(&items[1].item, Item::Header { inline: Some(a), closes: true, .. } if a.name == "x"));
+        assert!(matches!(&items[3].item, Item::Field { closes: true, .. }));
+    }
+
+    #[test]
+    fn scan_keeps_alias_tokens() {
+        let items = scan("erDiagram\np[\"Person\"] ||--|{ q : has\n");
+        assert!(matches!(&items[1].item, Item::Rel { a, a_tok, la, .. }
+            if a == "p" && a_tok == "p[\"Person\"]" && la.as_deref() == Some("Person")));
+    }
+
+    #[test]
+    fn parse_any_picks_the_diagram_kind() {
+        assert!(parse_any("flowchart LR\na --> b\n").is_roadmap());
+        assert!(!parse_any("erDiagram\nA ||--o{ B : x\n").is_roadmap());
+        let md = "# Plan\n```mermaid\nflowchart LR\na --> b\n```\n";
+        assert!(parse_any(md).is_roadmap());
+    }
+
     use super::*;
     use Cardinality::*;
 
@@ -588,10 +773,13 @@ erDiagram
 
     #[test]
     fn extracts_mermaid_from_markdown() {
-        let md = "# Doc\n```mermaid\nflowchart LR\nA-->B\n```\ntext\n```mermaid\nerDiagram\nA ||--|| B : x\n```\n";
-        let d = parse(&extract_er_source(md));
-        assert_eq!(d.entities.len(), 2);
+        let md = "# Doc\n```mermaid\nerDiagram\nA ||--|| B : x\n```\ntext\n```mermaid\nflowchart LR\nA-->B\n```\n```mermaid\nerDiagram\nC ||--|| D : y\n```\n";
+        let d = parse(&extract_source(md));
+        assert_eq!(d.entities.len(), 4, "all ER blocks, concatenated");
         assert!(d.warnings.is_empty(), "{:?}", d.warnings);
+        // The first diagram block decides the kind.
+        let md = "```mermaid\nflowchart LR\nA-->B\n```\n```mermaid\nerDiagram\nA ||--|| B : x\n```\n";
+        assert!(extract_source(md).starts_with("flowchart"));
     }
 
     #[test]
