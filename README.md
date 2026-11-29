@@ -136,6 +136,41 @@ If a file has no group lines, it is grouped automatically by relationship cluste
 The **Grouping** menu switches between *from file*, *by name prefix* (`billing_invoice`,
 `BillingInvoice`), *by clusters*, and *none*.
 
+## Business rules
+
+Rules live in the same file, next to the model they are about, again in comment lines:
+
+```mermaid
+erDiagram
+    %% rule refund_cap invariant on PAYMENT.amount: The sum of `REFUND.amount` over the refunds of a payment never exceeds `PAYMENT.amount`.
+    %% rule refund_cap why: Card schemes reject over-refunds.
+    %% rule refund_cap rejects: payment 100.00; refunds 60.00 and 40.01
+    %% lifecycle PAYMENT.status: [*] --> pending --> authorized --> captured
+    %% rule loyalty_tier decision on LOYALTY_ACCOUNT.tier, LOYALTY_ACCOUNT.points: The tier follows from the points balance.
+    %% rule loyalty_tier case: points<1000 => tier=bronze
+    %% rule loyalty_tier case: points>=1000 => tier=silver
+    PAYMENT ||--o{ REFUND : "refunded by"
+```
+
+- A rule has an id, a kind (`definition`, `access`, `derivation`, `decision`, `reaction`,
+  `transition` or `invariant`) and says what it is `on`: entities, fields, one `#tag` (every entity
+  carrying it) or one `group`. Without `on` it is about the whole model. The statement is one
+  sentence; a backticked `ENTITY.field` in it is a mention and is checked like a target.
+- `why`, `accepts`, `rejects` and `example` lines add the reason and concrete cases. `case` lines
+  form the table of a `decision`; `lifecycle` lines say which status may follow which.
+- The details panel lists the rules that reach the selected entity (filed on it, mentioning it,
+  through a tag or through its group), its lifecycles and decision tables. With nothing selected it
+  lists the rules about the whole model.
+- Rules are checked against the model on every load: an unknown entity, field, tag or option, a
+  state that cannot be reached, cases that overlap or leave a gap, a line that cannot be read. The
+  status bar counts the issues and lists them when hovered.
+- Renaming an entity or a field in the app rewrites the rule lines that name it. Deleting one
+  leaves its rules in the file, where they are reported until they are changed. Rules themselves are
+  written in the file, not in the app.
+
+[docs/rules.md](docs/rules.md) is the reference: every line, every check, and how to write a good
+statement. *Load example* shows rules on the commerce model.
+
 ## Diff mode
 
 ![Diff mode: ORDER changed (field type, key, removed and added fields), GIFT_CARD added, CART_ITEM removed](docs/screenshots/diff.png)

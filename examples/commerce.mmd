@@ -25,6 +25,37 @@ erDiagram
     %% describe PRICE: #derived The effective price of a variant in a price list.
     %% describe AUDIT_LOG: #append-only #pii Who did what, and when.
 
+    %% Business rules (in the details panel of the entities they reach; see docs/rules.md).
+    %% rule append_only transition on #append-only: Rows are only inserted, never updated or deleted; a correction is a new row.
+    %% rule derived_values transition on #derived: A derived value is written by the system only, never by a user.
+    %% rule pii_erasure reaction on #pii: When a customer asks for erasure, their personal data is anonymised within 30 days; what bookkeeping law requires is kept.
+    %% rule pii_erasure why: GDPR article 17; invoices and the addresses on them have to be kept.
+    %% rule order_has_lines invariant on ORDER: An order has at least one `ORDER_LINE`.
+    %% rule order_frozen transition on ORDER: Once an order is placed, its lines and amounts never change; corrections are made by return and refund.
+    %% rule order_addresses invariant on ORDER.shipping_address_id, ORDER.billing_address_id: Both addresses of an order belong to the customer who placed it (`ADDRESS.customer_id`).
+    %% rule own_orders access on ORDER: A customer reads only the orders they placed; staff with the role `support` read all.
+    %% rule own_orders accepts: Anna opens her own order
+    %% rule own_orders rejects: Anna requests an order of Ben by its id and gets "not found"
+    %% lifecycle PAYMENT.status: [*] --> pending --> authorized --> captured --> refunded
+    %% lifecycle PAYMENT.status: pending --> failed
+    %% lifecycle PAYMENT.status: authorized --> failed : authorization expired or was voided
+    %% rule refund_cap invariant on PAYMENT.amount: The sum of `REFUND.amount` over the refunds of a payment never exceeds `PAYMENT.amount`.
+    %% rule refund_cap why: Card schemes reject over-refunds, and finance reconciles per payment.
+    %% rule refund_cap accepts: payment 100.00; refunds 60.00 and 40.00
+    %% rule refund_cap rejects: payment 100.00; refunds 60.00 and 40.01
+    %% rule refund_only_captured transition on REFUND: A refund is created only for a payment in `PAYMENT.status=captured`.
+    %% rule return_refund reaction on RETURN: When a return is approved, the system creates a `REFUND` for the returned lines.
+    %% rule loyalty_balance derivation on LOYALTY_ACCOUNT.points: `LOYALTY_ACCOUNT.points` is the sum of `LOYALTY_TRANSACTION.delta` over the transactions of the account.
+    %% rule loyalty_balance example: +120, -50 and +10 give 80 points
+    %% rule loyalty_tier decision on LOYALTY_ACCOUNT.tier, LOYALTY_ACCOUNT.points: The tier follows from the points balance.
+    %% rule loyalty_tier case: points<1000 => tier=bronze
+    %% rule loyalty_tier case: points=1000..<5000 => tier=silver
+    %% rule loyalty_tier case: points>=5000 => tier=gold
+    %% rule loyalty_tier example: points=4999 => tier=silver
+    %% rule stock_on_hand derivation on STOCK_LEVEL.on_hand: `STOCK_LEVEL.on_hand` is the sum of `STOCK_MOVEMENT.delta` over the movements of that variant in that warehouse.
+    %% rule one_default_address invariant on ADDRESS.is_default: A customer has at most one address with `ADDRESS.is_default` set.
+    %% rule category_tree invariant on CATEGORY.parent_id: A category is never its own ancestor.
+
     %% ---- Customers
     CUSTOMER ||--o{ ADDRESS : "has"
     CUSTOMER }o--o| CUSTOMER_SEGMENT : "belongs to"

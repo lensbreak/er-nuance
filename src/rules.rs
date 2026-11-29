@@ -1477,6 +1477,22 @@ mod tests {
     }
 
     #[test]
+    fn the_example_has_rules_and_no_findings() {
+        let d = parse(crate::source::EXAMPLE);
+        assert!(check(&d).is_empty(), "{:#?}", check(&d));
+        assert!(d.warnings.is_empty(), "{:?}", d.warnings);
+        assert_eq!((d.rules.rules.len(), d.rules.lifecycles.len()), (15, 1));
+        let rule = |id: &str| d.rules.rules.iter().position(|r| r.id == id).unwrap_or_else(|| panic!("no {id}"));
+        let ix = index(&d);
+        assert_eq!(ix.reach[rule("append_only")].len(), 4, "every #append-only entity");
+        assert_eq!(d.rules.rules[rule("loyalty_tier")].cases.len(), 3);
+        let payment = d.entity_index("PAYMENT").unwrap();
+        let ids: Vec<&str> = ix.of_entity[payment].iter().map(|(r, _)| d.rules.rules[*r].id.as_str()).collect();
+        assert_eq!(ids, ["refund_cap", "refund_only_captured"]);
+        assert!(!crate::source::EXAMPLE.lines().any(|l| l.contains("%% rule") && l.contains("CART_ITEM")), "the diff test fixture drops such lines");
+    }
+
+    #[test]
     fn rule_lines_keep_file_lines_across_markdown_blocks() {
         let md = "# Model\n```mermaid\nerDiagram\n  %% rule aaa invariant on B.x: Uses a field of the second block.\n  A ||--o{ B : has\n```\nprose\n```mermaid\nerDiagram\n  B {\n    int x\n  }\n  %% rule bbb invariant on NOPE: Unknown.\n```\n";
         let d = parse(md);
