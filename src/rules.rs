@@ -136,6 +136,45 @@ pub struct Rule {
     pub line: usize,
 }
 
+/// One allowed change of a status field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transition {
+    pub from: String,
+    pub to: String,
+    /// What makes it happen, if the line says: `a --> b : label`.
+    pub label: String,
+    /// 0-based file line.
+    pub line: usize,
+}
+
+/// The allowed transitions of a status field, from all its `%% lifecycle` lines.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Lifecycle {
+    pub entity: String,
+    pub field: String,
+    /// The states the field can start in: `[*] --> state`.
+    pub initial: Vec<String>,
+    /// The states marked as an end: `state --> [*]`.
+    pub ends: Vec<String>,
+    pub transitions: Vec<Transition>,
+    /// The 0-based file line of its first line.
+    pub line: usize,
+}
+
+impl Lifecycle {
+    /// Every state, in the order first written.
+    pub fn states(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        let between = self.transitions.iter().flat_map(|t| [&t.from, &t.to]);
+        for s in self.initial.iter().chain(between).chain(&self.ends) {
+            if !out.contains(&s.as_str()) {
+                out.push(s);
+            }
+        }
+        out
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
     Error,
@@ -165,6 +204,9 @@ pub enum Code {
     UnknownOption,
     ValueConflict,
     StaleMention,
+    NoInitialState,
+    UnusedOption,
+    UnreachableState,
     WrappedLine,
     DetachedLine,
     UnknownDirective,
@@ -186,6 +228,9 @@ impl Code {
             Self::UnknownOption => "unknown-option",
             Self::ValueConflict => "value-conflict",
             Self::StaleMention => "stale-mention",
+            Self::NoInitialState => "no-initial-state",
+            Self::UnusedOption => "unused-option",
+            Self::UnreachableState => "unreachable-state",
             Self::WrappedLine => "wrapped-line",
             Self::DetachedLine => "detached-line",
             Self::UnknownDirective => "unknown-directive",
@@ -197,6 +242,9 @@ impl Code {
     pub fn severity(self) -> Severity {
         match self {
             Self::StaleMention
+            | Self::NoInitialState
+            | Self::UnusedOption
+            | Self::UnreachableState
             | Self::WrappedLine
             | Self::DetachedLine
             | Self::UnknownDirective
@@ -240,6 +288,8 @@ impl Finding {
 pub struct Rules {
     /// In file order; ids are unique (a second rule with an id is a finding, not a rule).
     pub rules: Vec<Rule>,
+    /// One per field that has `%% lifecycle` lines.
+    pub lifecycles: Vec<Lifecycle>,
     /// Findings that need only the rule lines themselves; [`check`] adds the rest.
     pub problems: Vec<Finding>,
 }
@@ -275,6 +325,9 @@ pub enum Directive {
     /// `<word> <id>: …` without `rule`, as in `%% why refund_cap: …`. A slip if `id` is a rule,
     /// otherwise an ordinary comment.
     Loose { word: String, id: String },
+    /// `lifecycle <ENTITY.field>: a --> b --> c` or `… a --> b : label`. The target is as written;
+    /// `[*]` stands before an initial state and after a final one.
+    Lifecycle { target: String, states: Vec<String>, label: String },
     /// A rule line that cannot be read: why.
     Bad(String),
     /// A comment that looks like a rule line but is not one: what a rule line looks like.
@@ -301,6 +354,9 @@ pub(crate) fn directive(rest: &str) -> Option<Directive> {
     let (word, tail) = split_word(rest);
     if word == "rule" {
         return (!tail.is_empty()).then(|| rule_line(tail));
+    }
+    if word.eq_ignore_ascii_case("lifecycle") || word.eq_ignore_ascii_case("lifecycles") {
+        return lifecycle_line(word, tail);
     }
     let colon = find_outside_quotes(tail, ':')?;
     let head = tokenize(&tail[..colon]);
@@ -418,6 +474,54 @@ fn rule_line(tail: &str) -> Directive {
         }
     };
     Directive::Rule { id: id.to_owned(), kind: second.to_owned(), targets, text: text.to_owned() }
+}
+
+const LIFECYCLE: &str = "a lifecycle line is `%% lifecycle <ENTITY.field>: [*] --> a --> b`";
+
+/// A line that starts with `%% lifecycle` in some spelling: the first word and what follows it.
+/// `None`: an ordinary comment, such as `%% lifecycle of an order`.
+fn lifecycle_line(word: &str, tail: &str) -> Option<Directive> {
+    use Directive::{Bad, Near};
+    let colon = find_outside_quotes(tail, ':')?;
+    let (target, body) = (tail[..colon].trim(), tail[colon + 1..].trim());
+    // A lifecycle is about a field; `%% lifecycle notes: …` is a comment.
+    let field = target.contains('.') && (!target.contains(char::is_whitespace) || target.starts_with('"'));
+    match (word == "lifecycle", field) {
+        (true, true) => {}
+        (true, false) => return Some(Near(format!("a comment that starts with `lifecycle`; {LIFECYCLE}"))),
+        (false, true) if body.contains("-->") => {
+            return Some(Near(format!("`{word}` is not a keyword: lifecycle lines start with `%% lifecycle`")));
+        }
+        (false, _) => return None,
+    }
+    if tail.contains(['{', '}']) {
+        return Some(Bad("`{` and `}` in a comment can break Mermaid: reword the line".to_owned()));
+    }
+    let (chain, label) = match find_outside_quotes(body, ':') {
+        Some(i) => (&body[..i], body[i + 1..].trim()),
+        None => (body, ""),
+    };
+    if !chain.contains("-->") {
+        let arrow = ["->", "→", "—>", "=>"].into_iter().find(|a| chain.contains(a));
+        return Some(Bad(match arrow {
+            Some(a) => format!("write a transition with `-->`, not `{a}`: `a --> b`"),
+            None => format!("a lifecycle line needs a transition; {LIFECYCLE}"),
+        }));
+    }
+    let states: Vec<String> = chain.split("-->").map(|s| s.trim().to_owned()).collect();
+    if let Some(bad) = states.iter().find(|s| s.is_empty() || s.contains(char::is_whitespace)) {
+        return Some(Bad(match bad.is_empty() {
+            true => "a transition needs a state on both sides of `-->`".to_owned(),
+            false => format!("`{bad}` is not a state: a state is one word"),
+        }));
+    }
+    if label.contains("-->") {
+        return Some(Bad("a label cannot contain `-->`: write one labelled transition per line".to_owned()));
+    }
+    if !label.is_empty() && states.len() > 2 {
+        return Some(Bad("a label goes on a line with one transition: `a --> b : label`".to_owned()));
+    }
+    Some(Directive::Lifecycle { target: target.to_owned(), states, label: label.to_owned() })
 }
 
 /// Splits at commas that are not inside quotes.
@@ -541,6 +645,15 @@ fn parts(line: &str) -> Option<(Range<usize>, Range<usize>)> {
 /// The byte ranges of the targets of a rule line (`… on a, b: …`), each as written. For editing:
 /// what is outside the ranges stays as it is.
 pub(crate) fn target_spans(line: &str) -> Vec<Range<usize>> {
+    // A lifecycle line has one target: what stands between the keyword and the `:`.
+    let lifecycle = line.trim_start().strip_prefix("%%").and_then(|t| t.trim_start().strip_prefix("lifecycle"));
+    if let Some(tail) = lifecycle
+        && let Some(colon) = find_outside_quotes(tail, ':')
+    {
+        let (base, target) = (line.len() - tail.len(), &tail[..colon]);
+        let from = base + target.len() - target.trim_start().len();
+        return std::iter::once(from..from + target.trim().len()).collect();
+    }
     let Some((head, _)) = parts(line) else { return Vec::new() };
     let text = &line[head.clone()];
     // The list starts after the word `on`.
@@ -706,6 +819,7 @@ pub(crate) fn fold(lines: Vec<(usize, Directive)>, d: &Diagram) -> Rules {
         }
         rules.push(Rule { id: id.clone(), kind, targets: resolved, text: statement.to_owned(), tags, line, ..Default::default() });
     }
+    let mut lifecycles: Vec<Lifecycle> = Vec::new();
     // Per rule: the line its next detail line must be on to follow directly.
     let mut next: Vec<usize> = rules.iter().map(|r| r.line + 1).collect();
     let ids: Vec<String> = rules.iter().map(|r| r.id.clone()).collect();
@@ -721,6 +835,34 @@ pub(crate) fn fold(lines: Vec<(usize, Directive)>, d: &Diagram) -> Rules {
                         false => format!("detail lines are `%% rule {id} <{}>: …`", DETAILS.join("|")),
                     };
                     found(UnknownDirective, line, Some(id.as_str()), format!("`%% {word} {id}: …` is not read as part of rule `{id}`: {fix}"));
+                }
+                continue;
+            }
+            Directive::Lifecycle { target: tok, states, label } => {
+                match target(tok, d) {
+                    Ok(Target::Field(entity, field)) => {
+                        let known = lifecycles.iter().position(|l| l.entity == entity && l.field == field);
+                        let at = known.unwrap_or_else(|| {
+                            lifecycles.push(Lifecycle { entity, field, line, ..Default::default() });
+                            lifecycles.len() - 1
+                        });
+                        let (lc, add) = (&mut lifecycles[at], |list: &mut Vec<String>, s: &String| {
+                            if !list.contains(s) {
+                                list.push(s.clone());
+                            }
+                        });
+                        for step in states.windows(2) {
+                            match (step[0].as_str(), step[1].as_str()) {
+                                ("[*]", "[*]") => {}
+                                ("[*]", _) => add(&mut lc.initial, &step[1]),
+                                (_, "[*]") => add(&mut lc.ends, &step[0]),
+                                (from, to) if lc.transitions.iter().any(|t| t.from == from && t.to == to) => {}
+                                (from, to) => lc.transitions.push(Transition { from: from.to_owned(), to: to.to_owned(), label: label.clone(), line }),
+                            }
+                        }
+                    }
+                    Ok(_) => found(Malformed, line, None, format!("`{tok}` is not a field: {LIFECYCLE}")),
+                    Err(why) => found(Malformed, line, None, why),
                 }
                 continue;
             }
@@ -754,8 +896,19 @@ pub(crate) fn fold(lines: Vec<(usize, Directive)>, d: &Diagram) -> Rules {
         }
     }
     out.rules = rules;
+    out.lifecycles = lifecycles;
     out.problems.sort_by_key(|f| f.line);
     out
+}
+
+/// The values field `a` of entity `e` can take, when the model says so: its closed option list,
+/// or else the states of its lifecycle.
+pub(crate) fn domain(d: &Diagram, e: usize, a: usize) -> Option<Vec<String>> {
+    let (entity, attr) = (&d.entities[e], &d.entities[e].attributes[a]);
+    options(attr).or_else(|| {
+        let lc = d.rules.lifecycles.iter().find(|l| l.entity == entity.id && l.field == attr.name)?;
+        Some(lc.states().into_iter().map(str::to_owned).collect())
+    })
 }
 
 /// Every finding about the rules of `d`: what could not be read, and what does not fit the model.
@@ -791,11 +944,11 @@ pub fn check(d: &Diagram) -> Vec<Finding> {
         }
         for m in mentions(&r.text, d) {
             let (Some(field), Some(e)) = (&m.field, d.entity_index(&m.entity)) else { continue };
-            let Some(a) = d.entities[e].attributes.iter().find(|a| a.name == *field) else {
+            let Some(a) = d.entities[e].attributes.iter().position(|a| a.name == *field) else {
                 found(StaleMention, r, format!("rule `{}` mentions `{}.{field}`, but `{}` has no such field{}", r.id, m.entity, m.entity, field_hint(e, field)));
                 continue;
             };
-            if let (Some(value), Some(options)) = (&m.value, options(a))
+            if let (Some(value), Some(options)) = (&m.value, domain(d, e, a))
                 && !options.contains(value)
             {
                 found(UnknownOption, r, format!("rule `{}`: `{value}` is not an option of `{}.{field}` ({}){}", r.id, m.entity, options.join(" | "), hint(value, options.iter().map(String::as_str))));
@@ -817,6 +970,47 @@ pub fn check(d: &Diagram) -> Vec<Finding> {
         let Some(Target::Field(e, f)) = determines(r) else { continue };
         if let Some(first) = rules[..i].iter().find(|o| determines(o) == determines(r)) {
             found(ValueConflict, r, format!("`{e}.{f}` is already determined by rule `{}` on line {}: a value has one derivation or decision", first.id, first.line + 1));
+        }
+    }
+    for lc in &d.rules.lifecycles {
+        let name = format!("{}.{}", lc.entity, lc.field);
+        let Some(e) = d.entity_index(&lc.entity) else {
+            out.push(Finding::new(UnknownEntity, lc.line, format!("lifecycle of `{name}`: no entity `{}`{}", lc.entity, entity_hint(&lc.entity))));
+            continue;
+        };
+        let Some(a) = d.entities[e].attributes.iter().find(|a| a.name == lc.field) else {
+            out.push(Finding::new(UnknownField, lc.line, format!("lifecycle of `{name}`: `{}` has no field `{}`{}", lc.entity, lc.field, field_hint(e, &lc.field))));
+            continue;
+        };
+        let states = lc.states();
+        if let Some(options) = options(a) {
+            for s in states.iter().filter(|s| !options.iter().any(|o| o == *s)) {
+                let line = lc.transitions.iter().find(|t| t.from == *s || t.to == *s).map_or(lc.line, |t| t.line);
+                out.push(Finding::new(UnknownOption, line, format!("`{s}` is not an option of `{name}` ({}){}", options.join(" | "), hint(s, options.iter().map(String::as_str)))));
+            }
+            let unused: Vec<&str> = options.iter().map(String::as_str).filter(|o| !states.contains(o)).collect();
+            if !unused.is_empty() {
+                out.push(Finding::new(UnusedOption, lc.line, format!("the lifecycle of `{name}` never uses {}: add transitions, or drop the option{}", unused.join(", "), if unused.len() == 1 { "" } else { "s" })));
+            }
+        }
+        if lc.initial.is_empty() {
+            out.push(Finding::new(NoInitialState, lc.line, format!("the lifecycle of `{name}` does not say where it starts: add `[*] --> <state>`")));
+            continue;
+        }
+        let mut reached: Vec<&str> = lc.initial.iter().map(String::as_str).collect();
+        let mut next = 0;
+        while let Some(&state) = reached.get(next) {
+            let onward = lc.transitions.iter().filter(|t| t.from == state).map(|t| t.to.as_str());
+            for to in onward.collect::<Vec<_>>() {
+                if !reached.contains(&to) {
+                    reached.push(to);
+                }
+            }
+            next += 1;
+        }
+        let lost: Vec<&str> = states.iter().copied().filter(|s| !reached.contains(s)).collect();
+        if !lost.is_empty() {
+            out.push(Finding::new(UnreachableState, lc.line, format!("in the lifecycle of `{name}`, {} cannot be reached from {}", lost.join(", "), lc.initial.join(", "))));
         }
     }
     out.sort_by_key(|f| f.line);
@@ -1134,6 +1328,80 @@ mod tests {
         let found = check(&d);
         assert_eq!(found.iter().map(|f| (f.code.name(), f.line - FIRST)).collect::<Vec<_>>(), [("value-conflict", 1)]);
         assert!(found[0].message.contains("rule `aaa`"), "{}", found[0].message);
+    }
+
+    #[test]
+    fn lifecycle_lines_add_up_to_states_and_transitions() {
+        let d = with(&[
+            "lifecycle PAYMENT.status: [*] --> pending --> captured --> refunded",
+            "lifecycle PAYMENT.status: pending --> refunded : voided before capture",
+            "lifecycle PAYMENT.status: refunded --> [*]",
+            "lifecycle PAYMENT.status: pending --> captured",
+        ]);
+        assert!(check(&d).is_empty(), "{:?}", check(&d));
+        assert_eq!(d.rules.lifecycles.len(), 1);
+        let lc = &d.rules.lifecycles[0];
+        assert_eq!((lc.entity.as_str(), lc.field.as_str(), lc.line), ("PAYMENT", "status", FIRST));
+        assert_eq!((&lc.initial, &lc.ends), (&vec!["pending".to_owned()], &vec!["refunded".to_owned()]));
+        assert_eq!(lc.states(), ["pending", "captured", "refunded"]);
+        let steps: Vec<(&str, &str, &str, usize)> = lc.transitions.iter().map(|t| (t.from.as_str(), t.to.as_str(), t.label.as_str(), t.line - FIRST)).collect();
+        assert_eq!(steps, [("pending", "captured", "", 0), ("captured", "refunded", "", 0), ("pending", "refunded", "voided before capture", 1)], "a repeated transition is one");
+    }
+
+    #[test]
+    fn a_lifecycle_is_checked_against_the_option_list() {
+        let d = with(&["lifecycle PAYMENT.status: pending --> captrued", "lifecycle PAYMENT.status: failed --> pending"]);
+        let found = check(&d);
+        assert_eq!(
+            found.iter().map(|f| (f.code.name(), f.line - FIRST)).collect::<Vec<_>>(),
+            [("unknown-option", 0), ("unused-option", 0), ("no-initial-state", 0), ("unknown-option", 1)]
+        );
+        assert!(found[0].message.contains("did you mean `captured`"), "{}", found[0].message);
+        assert!(found[1].message.contains("never uses captured, refunded"), "{}", found[1].message);
+        let d = with(&["lifecycle PAYMENT.status: [*] --> pending --> captured", "lifecycle PAYMENT.status: refunded --> captured"]);
+        let found = check(&d);
+        assert_eq!(found.iter().map(|f| (f.code.name(), f.line - FIRST)).collect::<Vec<_>>(), [("unreachable-state", 0)]);
+        assert!(found[0].message.contains("refunded cannot be reached from pending"), "{}", found[0].message);
+        assert!(found.iter().all(|f| f.code.severity() == Severity::Warning));
+    }
+
+    #[test]
+    fn without_a_closed_option_list_the_lifecycle_says_what_the_states_are() {
+        let d = with(&[
+            "lifecycle REFUND.amount: [*] --> open --> done",
+            "rule aaa transition on REFUND: Only while `REFUND.amount=open`, never when `REFUND.amount=closed`.",
+        ]);
+        let found = check(&d);
+        assert_eq!(found.iter().map(|f| (f.code.name(), f.line - FIRST)).collect::<Vec<_>>(), [("unknown-option", 1)]);
+        assert!(found[0].message.contains("open | done"), "{}", found[0].message);
+        let open = parse("erDiagram\n  A {\n    string status \"new | old | ...\"\n  }\n  %% lifecycle A.status: [*] --> new --> archived\n");
+        assert!(check(&open).is_empty(), "an option list that ends in ... is open: {:?}", check(&open));
+    }
+
+    #[test]
+    fn unreadable_lifecycle_lines_say_what_to_write() {
+        let cases = [
+            ("lifecycle PAYMENT.status: pending -> captured", "malformed", "`-->`, not `->`"),
+            ("lifecycle PAYMENT.status: pending", "malformed", "needs a transition"),
+            ("lifecycle PAYMENT.status: pending -->", "malformed", "both sides"),
+            ("lifecycle PAYMENT.status: pending --> two words", "malformed", "one word"),
+            ("lifecycle PAYMENT.status: [*] --> pending --> captured --> refunded : all at once", "malformed", "one transition"),
+            ("lifecycle PAYMENT.status: pending --> captured : then captured --> refunded", "malformed", "cannot contain"),
+            ("lifecycle PAYMENT.nope: [*] --> pending", "unknown-field", "no field `nope`"),
+            ("lifecycle NOPE.status: [*] --> pending", "unknown-entity", "no entity `NOPE`"),
+            ("lifecycle PAYMENT: pending --> captured", "unknown-directive", "starts with `lifecycle`"),
+            ("lifecycle notes: ask finance first", "unknown-directive", "starts with `lifecycle`"),
+            ("Lifecycle PAYMENT.status: [*] --> pending", "unknown-directive", "not a keyword"),
+        ];
+        for (line, code, part) in cases {
+            let found = check(&with(&[line]));
+            assert_eq!(found.len(), 1, "{line}: {found:?}");
+            assert_eq!(found[0].code.name(), code, "{line}");
+            assert!(found[0].message.contains(part), "{line}: {}", found[0].message);
+        }
+        for comment in ["lifecycle of an order", "Lifecycle notes: ask finance first", "lifecycles v1.2: a draft"] {
+            assert!(check(&with(&[comment])).is_empty(), "{comment}");
+        }
     }
 
     #[test]

@@ -35,6 +35,32 @@ pub(super) fn entity_rules(ui: &mut egui::Ui, scene: &Scene, e: usize, actions: 
     }
 }
 
+/// The lifecycles of the fields of entity `e`: where a status starts, and what can follow what.
+pub(super) fn lifecycles(ui: &mut egui::Ui, scene: &Scene, e: usize) {
+    let id = &scene.diagram.entities[e].id;
+    for lc in scene.diagram.rules.lifecycles.iter().filter(|l| l.entity == *id) {
+        ui.separator();
+        ui.label(RichText::new(format!("Lifecycle of {}", lc.field)).strong());
+        if !lc.initial.is_empty() {
+            ui.label(RichText::new(format!("starts as {}", lc.initial.join(", "))).weak());
+        }
+        for state in lc.states() {
+            let next: Vec<String> = lc
+                .transitions
+                .iter()
+                .filter(|t| t.from == state)
+                .map(|t| if t.label.is_empty() { t.to.clone() } else { format!("{} ({})", t.to, t.label) })
+                .collect();
+            if !next.is_empty() {
+                ui.label(RichText::new(format!("{state} → {}", next.join(", "))).monospace());
+            }
+        }
+        if !lc.ends.is_empty() {
+            ui.label(RichText::new(format!("ends as {}", lc.ends.join(", "))).weak());
+        }
+    }
+}
+
 /// The rules about the whole model: those without targets.
 pub(super) fn model_rules(ui: &mut egui::Ui, scene: &Scene, actions: &mut Vec<Action>) {
     let rules: Vec<usize> = (0..scene.diagram.rules.rules.len())

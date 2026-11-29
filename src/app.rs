@@ -2607,6 +2607,7 @@ impl ErApp {
                     if er_edit && ui.small_button("+ Add field").clicked() {
                         actions.push(Action::EditField(e, None));
                     }
+                    rule_view::lifecycles(ui, scene, e);
                     rule_view::entity_rules(ui, scene, e, actions);
                     ui.separator();
                     let rels: Vec<usize> = scene.diagram.relationships_of(e).collect();
@@ -5019,7 +5020,7 @@ mod screenshots {
 
     // ---- business rules ----
 
-    const RULES: &str = "erDiagram\n    %% describe A: #core The main thing.\n    A ||--o{ B : x\n    A {\n        int id PK\n        text name\n    }\n    %% rule name_set invariant on A.name: #draft Every `A` has a name.\n    %% rule name_set why: Lists show it.\n    %% rule name_set accepts: name \"x\"\n    %% rule core_kept transition on #core: A core entity is never deleted.\n    %% rule all_ids definition: An id is a whole number.\n";
+    const RULES: &str = "erDiagram\n    %% describe A: #core The main thing.\n    A ||--o{ B : x\n    A {\n        int id PK\n        text name\n    }\n    %% rule name_set invariant on A.name: #draft Every `A` has a name.\n    %% rule name_set why: Lists show it.\n    %% rule name_set accepts: name \"x\"\n    %% rule core_kept transition on #core: A core entity is never deleted.\n    %% rule all_ids definition: An id is a whole number.\n    %% lifecycle A.name: [*] --> draft --> dropped\n    %% lifecycle A.name: draft --> final : when reviewed\n";
 
     /// How many labels on screen say exactly `text`.
     fn shown(h: &Harness<'static, ErApp>, text: &str) -> usize {
@@ -5044,6 +5045,7 @@ mod screenshots {
         h.run_steps(2);
         assert_eq!((shown(&h, "all_ids"), shown(&h, "name_set"), shown(&h, "core_kept")), (0, 1, 1));
         assert_eq!(shown(&h, "why: Lists show it."), 1);
+        assert_eq!((shown(&h, "Lifecycle of name"), shown(&h, "draft → dropped, final (when reviewed)")), (1, 1));
         h.state_mut().selected = Some(NodeRef::Entity(b));
         h.run_steps(2);
         assert_eq!(shown(&h, "name_set"), 0, "B has no rules");
@@ -5096,7 +5098,7 @@ mod screenshots {
         let a = idx(&h, "A");
         h.state_mut().apply(&ctx, Action::DeleteField(a, 1), 0.0);
         assert!(h.state().status.ends_with("removed field name · 1 rule still names it"), "{}", h.state().status);
-        assert_eq!(found(&h), ["unknown-field"]);
+        assert_eq!(found(&h), ["unknown-field", "unknown-field"], "the rule and the lifecycle of the field");
         assert!(std::fs::read_to_string(&p).unwrap().contains("%% rule name_set invariant on A.name:"));
         h.state_mut().apply(&ctx, Action::Undo, 0.0);
         assert!(found(&h).is_empty());
@@ -5105,7 +5107,7 @@ mod screenshots {
         h.run_steps(2);
         assert_eq!(shown(&h, "1 rule names it. Rules stay in the file and are reported as issues until they are changed there."), 1);
         h.state_mut().er_commit_delete(&ctx);
-        assert_eq!(found(&h), ["unknown-entity", "unknown-tag"]);
+        assert_eq!(found(&h), ["unknown-entity", "unknown-tag", "unknown-entity"]);
         assert!(std::fs::read_to_string(&p).unwrap().contains("%% rule name_set invariant on A.name:"));
     }
 }

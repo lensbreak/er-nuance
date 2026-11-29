@@ -845,6 +845,17 @@ mod tests {
     }
 
     #[test]
+    fn renames_rewrite_lifecycle_targets() {
+        let t = "erDiagram\n  A {\n    string status\n  }\n  %% lifecycle A.status: [*] --> open\n  %% lifecycle A.status: open --> done : when A.status is settled\n";
+        let out = run(t, rename_entity(t, "A", "Z"));
+        assert!(out.ends_with("  %% lifecycle Z.status: [*] --> open\n  %% lifecycle Z.status: open --> done : when A.status is settled\n"), "{out}");
+        let out = run(t, set_field(t, "A", 0, "status", Some(&field("string", "state", &[], None))));
+        assert!(out.ends_with("  %% lifecycle A.state: [*] --> open\n  %% lifecycle A.state: open --> done : when A.status is settled\n"), "{out}");
+        assert_eq!(parse(&out).rules.lifecycles[0].field, "state");
+        assert_eq!(codes(&out), [] as [&str; 0]);
+    }
+
+    #[test]
     fn a_rule_line_inside_a_removed_block_is_kept() {
         let t = "erDiagram\n  A {\n    %% rule aaa invariant on B: About B.\n    int x\n  }\n  B\n";
         let out = run(t, remove_entity(t, "A"));
