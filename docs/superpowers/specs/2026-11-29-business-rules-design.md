@@ -1,0 +1,230 @@
+# Business rules — design
+
+Status: proposal for review, 2026-11-29.
+
+## Goal
+
+Let business rules live in the diagram file, attached to the entities and fields they are about, so
+the file is the one place a rule is defined. People review rules in the app and in diffs; coding
+agents read them before they implement (tables, constraints, policies, validation, tests) and cite
+them in the code they write. A checker keeps rules and model from drifting apart.
+
+Success: a rule that names a field which was renamed or removed is reported, with file and line, in
+the app and by `ernuance check`; `ernuance context FILE ENTITY` prints everything an implementer has
+to respect for that entity; `ernuance trace` says which rules no code cites.
+
+## Non-goals
+
+- Formal expressions (CEL or SQL), evaluating rules against data, generating code.
+- Editing rules in the app. Rules are written in the file; the app shows them.
+- Proving that two prose rules do not contradict each other. Rules that reach the same element are
+  shown and exported together so a reader can see it.
+- User-defined lint rules, a config file, plugins, an LSP or MCP server.
+- New dependencies.
+
+## Format
+
+Two new comment keywords. Mermaid ignores the lines; older versions of the app skip them.
+
+```text
+%% rule <id> <kind> [on <target>, <target>…]: [#tag…] <statement>
+%% rule <id> why: <rationale, source or link>
+%% rule <id> accepts: <a concrete case the rule allows>
+%% rule <id> rejects: <a concrete case the rule forbids>
+%% rule <id> example: <an illustration; on a decision: inputs => outputs>
+%% rule <id> case: <cond> <cond>… => <out> <out>…
+%% rule <id> case: otherwise => <out>…
+%% lifecycle <ENTITY.field>: [*] --> a --> b --> c
+%% lifecycle <ENTITY.field>: a --> b : <label>
+```
+
+The format is strict on purpose: relaxing it later breaks no file, tightening it would. Everything
+that could fail silently produces a finding instead.
+
+- `<id>`: a lowercase ASCII letter, then lowercase letters, digits and single underscores; 3 to 48
+  characters; unique per file; not a keyword (a kind, a detail keyword, `on`, `group`, `otherwise`).
+  It is a valid SQL and TypeScript identifier. Code cites a rule as `rule:<id>`.
+- `<kind>`, mandatory, the first that fits:
+
+  | kind | says |
+  |---|---|
+  | `definition` | what a term means; enforces nothing |
+  | `access` | who may read or change which rows |
+  | `derivation` | what a value is, from other data |
+  | `decision` | what a value is, from listed cases |
+  | `reaction` | what the system does when an event or a point in time occurs |
+  | `transition` | which create, change, delete or status change is allowed |
+  | `invariant` | what holds in every valid state |
+
+- `<target>`: `ENTITY` or `ENTITY.field`, several allowed; or one `#tag` (each entity carrying it)
+  or one `group <Name>` (each member, as declared in the file); without `on` the rule is about the
+  whole model. The first target is where the rule is filed. A token that names an entity as a whole
+  is that entity; otherwise every split at a dot is tried and the one that gives an existing entity
+  and field wins.
+- Statement: one sentence on one line, ending in punctuation; markup as in descriptions. Leading
+  `#tags` classify the rule and stay out of the diagram's tag list. `#untraced` and `#draft` exempt
+  it from tracing; `#first-match` is reserved.
+- Mentions: backticked `ENTITY`, `ENTITY.field` and `ENTITY.field=value` in a statement count as
+  affected, follow renames made in the app, and are checked. `rule:<id>` in a text refers to another
+  rule and must resolve. Other backticked text is code.
+- Detail lines carry the id of their rule and directly follow it.
+- Lifecycle: `[*] --> state` names an initial state (several are allowed), so line order means
+  nothing; `state --> [*]` marks an end. A label is allowed on a single transition only. States are
+  checked against the field's option list when it is closed (no `...`); without an option list the
+  lifecycle's states are the field's domain.
+- Case: `<cond>` is `name OP value` without spaces, OP one of `=`, `!=`, `<`, `<=`, `>`, `>=`. A
+  value is a token, a quoted string, alternatives `a|b|c` (`!=a|b`: none of), an inclusive range
+  `lo..hi` or a half-open one `lo..<hi`. A value starting with a digit or `-` is a plain number,
+  unless it is in the domain of the bound field or quoted; units go in the name. An input a case does
+  not mention matches anything; naming it twice bounds it on both sides. `<out>` is `name=value`;
+  every case sets the same outputs. A name is `ENTITY.field`, or bare: the field of exactly one
+  target, the id of a `definition` rule, or an output of another decision. Cases are mutually
+  exclusive and unordered; `otherwise` applies when none matches; with no match and no `otherwise`
+  the operation is rejected. On a decision, `example: <inputs> => <outputs>` is evaluated.
+- No `{` or `}` in rule lines, and rule lines go outside entity blocks: both can break Mermaid.
+- The format grows by addition only and carries no version marker: an older binary reports a newer
+  detail keyword as unknown.
+
+```text
+%% rule refund_cap invariant on PAYMENT.amount: The sum of `REFUND.amount` over a payment's refunds never exceeds `PAYMENT.amount`.
+%% rule refund_cap why: Card schemes reject over-refunds, and finance reconciles per payment.
+%% rule refund_cap accepts: payment 100.00; refunds 60.00 and 40.00
+%% rule refund_cap rejects: payment 100.00; refunds 60.00 and 40.01
+%% lifecycle PAYMENT.status: [*] --> pending --> authorized --> captured --> refunded
+%% rule loyalty_tier decision on LOYALTY_ACCOUNT.tier, LOYALTY_ACCOUNT.points: The tier follows from the points balance.
+%% rule loyalty_tier case: points<1000 => tier=bronze
+%% rule loyalty_tier case: points=1000..<5000 => tier=silver
+%% rule loyalty_tier case: points>=5000 => tier=gold
+%% rule loyalty_tier example: points=4999 => tier=silver
+```
+
+## Units
+
+| Unit | Job | Depends on |
+|---|---|---|
+| `src/rules.rs` (new, pure) | the grammar (`directive`, `target`, `target_spans`, `mention_spans`, `Display`), `Rule`, `Kind`, `Target`, `Lifecycle`, `Rules`, `fold`, `check(&Diagram) -> Vec<Finding>`, `index(&Diagram) -> Index` | `model` |
+| `src/decision.rs` (new, pure) | `Case`, `Cond`, `parse_case`, name binding, overlap / gap analysis, example evaluation, `table(&Rule)` for grids and Markdown | `rules` |
+| `src/app/rule_view.rs` (new) | view-only widgets: rules of an entity, rule card, lifecycle lines, decision grid, Rules / Issues panel | `scene` |
+| `src/export.rs` (new, native) | check report, JSON export (`version: 1`), Markdown rulebook, focused context | `rules`, `serde` |
+| `src/trace.rs` (new, native) | walk, `rule:<id>` markers, report, `--since` | `vcs`, `diff` |
+| `model.rs` | `Diagram.rules: rules::Rules` | |
+| `mermaid.rs` | `Item::Rule(Directive)` in `scan_line`; `parse` folds rule lines once every entity is known | `rules` |
+| `er_edit.rs` | `rename_entity` and `set_field` rewrite references; deletes keep rule lines | `rules`, `decision` |
+| `diff.rs` | `DiffMarks.{rules, lifecycles, findings}`, `rule_changes`, notes on affected entities | `rules` |
+| `scene.rs`, `canvas.rs`, `app.rs` | index and findings in the scene; badge, markers, highlight; panels, search, palette | all |
+| `cli.rs`, `main.rs` | `check`, `export`, `context`, `trace`, `guide`: print and exit before any window opens | `clap` |
+
+The grammar is known only to `rules.rs` and `decision.rs`; the editor asks them for spans.
+
+```rust
+pub struct Rule { id, kind, targets: Vec<Target>, text, tags, why, examples, cases, line }
+pub enum Target { Entity(String), Field(String, String), Tag(String), Group(String) }
+pub struct Rules { rules: Vec<Rule>, lifecycles: Vec<Lifecycle>, problems: Vec<Finding> }
+pub struct Finding { code: Code, line: usize, rule: Option<String>, entity: Option<String>, message: String }
+pub enum Via { Anchor, Target, Mention, Tag, Group }
+```
+
+Targets stay as written while scanning and are resolved in `fold`. Unreadable rule lines become
+`Rules.problems`, not `Diagram.warnings`, so they carry a code and a line.
+
+## Checker
+
+`rules::check` is pure and the same in the app and the CLI; `Code::name()` is the stable string and
+the severity follows from the code. Messages say how to fix ("no entity `PAYMNT`; did you mean
+`PAYMENT`?"), with their own wording for the likely slips: kind before id or missing, targets
+without `on`, `->` for `-->`, spaces or `==` in a condition, `else` for `otherwise`, `2kg` or
+`10-49` as a value, tiers written first-match, curly quotes.
+
+| Level | Codes |
+|---|---|
+| error | `malformed`, `unknown-kind`, `duplicate-rule`, `unknown-rule`, `unknown-entity`, `unknown-field`, `unknown-tag`, `unknown-group`, `unknown-option`, `value-conflict`, `not-a-decision`, `unknown-name`, `ambiguous-name`, `outputs-differ`, `not-numeric`, `conflicting-cases`, `example-mismatch` |
+| warning | `overlapping-cases`, `gap`, `dead-case`, `decision-without-cases`, `no-initial-state`, `unused-option`, `unreachable-state`, `stale-mention`, `wrapped-line`, `detached-line`, `unknown-directive`, `outside-diagram`, `inside-block` |
+| note | `not-analysed` |
+
+- `value-conflict`: two derivation or decision rules determine the same field.
+- `wrapped-line`: a statement without closing punctuation, i.e. wrapped onto a second line and lost.
+- `unknown-directive`: a near-miss of the two keywords (`%% Rule …`, `%% rules …`,
+  `%% why refund_cap: …`). A comment that merely starts with `rule ` or `lifecycle ` and has no rule
+  shape is this warning, never an error.
+- `outside-diagram`: a rule line in Markdown outside a mermaid fence, where nothing reads it.
+- Decision tables: representative values per input (a closed option list; or the literals used plus
+  "other"; or numeric breakpoints with a point below, between and above, integer fields having no
+  point in between) are enumerated over the cartesian product, capped at 20 000 combinations. This
+  is a lint over representative values, not a proof.
+- In view mode `Scene::with_diff` stores the findings next to `analysis`. A merged diagram cannot be
+  checked, so `diff()` checks the new version and carries the result in `DiffMarks.findings`.
+
+## Editing safety
+
+- Rename of an entity or a field: targets, mentions, lifecycle fields and case names are rewritten
+  in the same `Change`: distinct lines, replace only, exact spans. `apply` still refuses a stale
+  file and undo is one step. No other text is touched.
+- Delete of an entity or a field: rule lines stay and are reported at once; the confirmation and
+  the status line say how many rules still refer to it.
+- A rule line inside the block of a deleted entity survives, as a describe line does.
+
+## Viewing
+
+- Details panel: the rules of the selected entity, grouped "On this entity", "Also affects it",
+  "Via #tag", "Via group"; decision rules as a grid; lifecycles as `state → next, next`; `§` on
+  fields that rules name. Nothing selected: the model-wide rules.
+- Left panel, plain ER view: "Issues (n) — N / Shift+N" and "Rules (n)". Click selects a rule,
+  double-click expands only its groups. In diff mode the issues of the new version join Changes.
+- Canvas: `§n` after the tag chips; a selected rule outlines every entity it reaches. Neither badge
+  nor marker is clickable (hit-testing is by row).
+- Search and the command palette find rules by id, text and tag. The status line gains
+  "· n rules · m issues" when non-zero.
+- Roadmaps have no rules; a rule line in a flowchart is a parser warning.
+
+## Diff semantics
+
+- Rules match by id, lifecycles by entity and field. Kind, targets, text, tags, why, examples and
+  cases are compared; the line is not, so moving lines is no change.
+- A differing rule adds a note to each entity it targets directly, which makes a `Same` entity
+  `Changed`. Model-wide, tag and group rules appear in the Changes list only; `is_identical` counts
+  them. An entity that gains or loses a tag says which rules now reach it.
+
+## CLI
+
+```sh
+ernuance check FILE [--format text|json] [--deny-warnings]
+ernuance export FILE [--format json|md]
+ernuance context FILE [ENTITY|ENTITY.field]… [--tag TAG]… [--group NAME]… [--rule ID]…
+ernuance trace FILE [--in PATH]… [--since REV] [--marker rule:] [--strict] [--format text|json]
+ernuance guide
+```
+
+- Exit 0 clean, 1 findings at error level (warnings too with `--deny-warnings` / `--strict`), 2
+  usage or I/O. Text findings are `FILE:LINE: severity[code]: message`.
+- Every command takes `-o FILE` and then writes UTF-8 itself; JSON escapes non-ASCII. Windows
+  PowerShell re-encodes what a program prints into a pipe or a redirect.
+- `context` prints the named entities with fields and relationships, their neighbours, and every
+  rule, lifecycle and table reaching them.
+- `trace` walks the roots (default `.`), skipping hidden directories, `node_modules`, `target`,
+  `dist`, `build`, `.next`, symlinks, files over 1 MiB, non-UTF-8, Markdown and Mermaid files. It
+  reports rules without a marker (`definition`, `#untraced` and `#draft` are exempt) and markers
+  naming no rule. `--since REV` lists the rules added, changed or removed since REV with their
+  marker locations.
+- `guide` prints `docs/rules.md`, which ends with the loop for coding agents.
+
+## Fixes found on the way
+
+- `rename_entity` indexes `doc.lines[s.line]` for the synthetic item `scan` appends for an
+  unterminated block, so renaming in a file with an unclosed block panics.
+- A UTF-8 byte-order mark hides the first line, and a roadmap with one is read as an ER diagram.
+
+## Testing
+
+- `rules.rs`: every directive form; every finding code with its line; near-misses; file lines
+  across Markdown blocks; CRLF and BOM; every prefix of every rule line of the example parses.
+- `decision.rs`: literals, binding, overlap, gap, integer fields, half-open ranges, the cap,
+  evaluated examples.
+- `er_edit.rs`: renames rewrite references and nothing else; apply / invert round trip; deletes
+  keep rule lines; inserts never split a rule from its detail lines.
+- `diff.rs`: match by id; reorder is no change; a rule-only change is a difference.
+- `cli.rs`, `export.rs`, `trace.rs`: exit codes, report format, JSON shape, walk skips, markers,
+  `--since` against a temporary repository.
+- `app.rs`: headless tests for the panels, N / Shift+N, highlight, search, palette, undo.
+- `examples/commerce.mmd` gains rules and must stay free of warnings and findings.
+
+Not done by Claude without asking: pushing the branch, opening the pull request.
