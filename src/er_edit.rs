@@ -320,7 +320,8 @@ pub fn rename_entity(text: &str, old: &str, new: &str) -> Result<Change, String>
     let doc = Doc::new(text);
     let mut c = Change::default();
     for s in &doc.items {
-        let line = doc.lines[s.line];
+        // An unterminated block is reported on a line past the end.
+        let Some(&line) = doc.lines.get(s.line) else { continue };
         let ind = indent(line);
         let body = line.trim_start();
         let rewritten = match &s.item {
@@ -733,6 +734,21 @@ mod tests {
         assert_eq!(d.groups[0].members, ["Z", "B"]);
         assert!(rename_entity(t, "A", "B").is_err(), "taken");
         assert!(rename_entity(t, "Q", "R").is_err(), "unknown");
+    }
+
+    #[test]
+    fn renaming_survives_an_unterminated_block() {
+        let t = "erDiagram\n  A ||--o{ B : x\n  A {\n    int id\n";
+        let out = run(t, rename_entity(t, "A", "Z"));
+        assert_eq!(out, "erDiagram\n  Z ||--o{ B : x\n  Z {\n    int id\n");
+    }
+
+    #[test]
+    fn an_edit_keeps_a_byte_order_mark() {
+        let t = "\u{feff}erDiagram\n  A ||--o{ B : x\n";
+        let out = run(t, rename_entity(t, "A", "Z"));
+        assert_eq!(out, "\u{feff}erDiagram\n  Z ||--o{ B : x\n");
+        assert_eq!(parse(&out).entities.len(), 2);
     }
 
     #[test]

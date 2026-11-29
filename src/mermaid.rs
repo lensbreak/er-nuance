@@ -23,6 +23,12 @@ pub fn parse_any(text: &str) -> Diagram {
 
 const KEYWORDS: [&str; 3] = ["erDiagram", "flowchart", "graph"];
 
+/// `text` without the byte-order mark some editors put first. It is on the first line only, so
+/// line numbers stay the same.
+fn without_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 fn diagram_keyword(src: &str) -> Option<&'static str> {
     src.lines().find_map(|l| KEYWORDS.iter().copied().find(|k| l.trim_start().starts_with(k)))
 }
@@ -31,6 +37,7 @@ fn diagram_keyword(src: &str) -> Option<&'static str> {
 /// all `erDiagram` blocks, concatenated, or the first `flowchart` / `graph` block. Otherwise returns
 /// `src` unchanged.
 pub fn extract_source(src: &str) -> String {
+    let src = without_bom(src);
     if !src.contains("```") {
         return src.to_owned();
     }
@@ -91,6 +98,7 @@ fn block_keyword(lines: &[&str], r: &std::ops::Range<usize>) -> Option<&'static 
 /// ```` ```mermaid ```` block whose diagram is a `flowchart` / `graph`, or all lines without fences.
 /// `extract_source` returns exactly these lines for a roadmap.
 pub fn diagram_lines(text: &str) -> std::ops::Range<usize> {
+    let text = without_bom(text);
     let lines: Vec<&str> = text.lines().collect();
     if !text.contains("```") {
         return 0..lines.len();
@@ -107,6 +115,7 @@ pub fn diagram_lines(text: &str) -> std::ops::Range<usize> {
 /// when there are no such blocks.
 #[allow(clippy::single_range_in_vec_init)]
 pub fn er_blocks(text: &str) -> Vec<std::ops::Range<usize>> {
+    let text = without_bom(text);
     let lines: Vec<&str> = text.lines().collect();
     if !text.contains("```") {
         return vec![0..lines.len()];
@@ -200,6 +209,7 @@ pub struct Scanned {
 /// n-th `Rel` is the n-th relationship of [`parse`]; the fields of an entity come in the order of
 /// its attributes.
 pub fn scan(text: &str) -> Vec<Scanned> {
+    let text = without_bom(text);
     let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
     let mut current: Option<String> = None;
@@ -625,6 +635,19 @@ mod tests {
         assert!(matches!(at(9), Item::Field { id, attr, closes: false } if id == "C" && attr.name == "id"));
         assert!(matches!(at(10), Item::Close));
         assert!(items.iter().all(|s| s.line != 5), "prose is not scanned");
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_not_part_of_the_first_line() {
+        let d = parse("\u{feff}erDiagram\nA ||--o{ B : x\n");
+        assert!(d.warnings.is_empty(), "{:?}", d.warnings);
+        assert_eq!(d.entities.len(), 2);
+        assert!(parse_any("\u{feff}flowchart LR\na --> b\n").is_roadmap());
+        let md = "\u{feff}```mermaid\nerDiagram\nA ||--o{ B : x\n```\n";
+        assert_eq!(er_blocks(md), vec![1..3]);
+        assert_eq!(parse_any(md).entities.len(), 2);
+        assert_eq!(diagram_lines("\u{feff}```mermaid\nflowchart LR\na --> b\n```\n"), 1..3);
+        assert!(extract_source("\u{feff}```mermaid\nflowchart LR\na --> b\n```\n").starts_with("flowchart"));
     }
 
     #[test]
