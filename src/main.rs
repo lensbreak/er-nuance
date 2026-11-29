@@ -20,6 +20,7 @@ mod richtext;
 mod roadmap;
 mod er_edit;
 mod roadmap_edit;
+mod rules;
 mod scene;
 mod source;
 mod timeline;

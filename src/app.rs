@@ -21,6 +21,7 @@ use crate::source::{Side, Source};
 use crate::vcs::{self, Rev};
 
 mod er;
+mod rule_view;
 
 const SEARCH_ID: &str = "entity-search";
 /// The project's home, from `Cargo.toml`.
@@ -762,12 +763,20 @@ impl ErApp {
                     if issues == 1 { "" } else { "s" },
                 )
             }
-            _ => format!(
-                "{} entities · {} relationships · {} groups{warnings}",
-                scene.diagram.entities.len(),
-                scene.diagram.relationships.len(),
-                scene.grouping.groups.len(),
-            ),
+            _ => {
+                // Rules and their issues are only mentioned when the diagram has any.
+                let rules = match (scene.diagram.rules.rules.len(), scene.findings.len()) {
+                    (0, 0) => String::new(),
+                    (r, 0) => format!(" · {r} rules"),
+                    (r, i) => format!(" · {r} rules · {i} issue{}", if i == 1 { "" } else { "s" }),
+                };
+                format!(
+                    "{} entities · {} relationships · {} groups{rules}{warnings}",
+                    scene.diagram.entities.len(),
+                    scene.diagram.relationships.len(),
+                    scene.grouping.groups.len(),
+                )
+            }
         };
         self.scene = Some(scene);
     }
@@ -2451,6 +2460,11 @@ impl ErApp {
                 RichText::new("Select an entity or group to see its fields and relationships.")
                     .weak(),
             );
+            if let Some(scene) = &self.scene {
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .show(ui, |ui| rule_view::model_rules(ui, scene, actions));
+            }
             return;
         };
         let er_edit = self.editable() && !scene.is_roadmap();
@@ -2593,6 +2607,7 @@ impl ErApp {
                     if er_edit && ui.small_button("+ Add field").clicked() {
                         actions.push(Action::EditField(e, None));
                     }
+                    rule_view::entity_rules(ui, scene, e, actions);
                     ui.separator();
                     let rels: Vec<usize> = scene.diagram.relationships_of(e).collect();
                     ui.label(RichText::new(format!("Relationships ({})", rels.len())).strong());
@@ -2833,10 +2848,12 @@ impl ErApp {
         ui.horizontal(|ui| {
             ui.label(&self.status);
             if let Some(scene) = &self.scene
-                && !scene.diagram.warnings.is_empty()
+                && !(scene.diagram.warnings.is_empty() && scene.findings.is_empty())
             {
+                let findings = scene.findings.iter().map(|f| f.text());
+                let all: Vec<String> = scene.diagram.warnings.iter().cloned().chain(findings).collect();
                 ui.label(RichText::new("⚠").color(ui.visuals().warn_fg_color))
-                    .on_hover_text(scene.diagram.warnings.join("\n"));
+                    .on_hover_text(all.join("\n"));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(format!("{:.0}%", self.cam.zoom * 100.0));
@@ -3477,8 +3494,13 @@ fn node_tooltip(ui: &mut egui::Ui, scene: &Scene, n: NodeRef, field: Option<usiz
                 ui.set_max_width(380.0);
                 ui.label(description_job(ui, d, 380.0));
             }
+            let rules = match scene.rules.of_entity[e].len() {
+                0 => String::new(),
+                1 => " · 1 rule".to_owned(),
+                n => format!(" · {n} rules"),
+            };
             ui.label(format!(
-                "{} fields · {} relationships",
+                "{} fields · {} relationships{rules}",
                 ent.attributes.len(),
                 scene.diagram.relationships_of(e).count()
             ));
@@ -4993,5 +5015,49 @@ mod screenshots {
         assert!(titles.iter().any(|t| t == "Focus: open tickets"));
         assert!(!titles.iter().any(|t| t.starts_with("Grouping:")), "grouping does not apply");
         assert!(!titles.iter().any(|t| t.starts_with("Compare with")), "no diff for roadmaps");
+    }
+
+    // ---- business rules ----
+
+    const RULES: &str = "erDiagram\n    %% describe A: #core The main thing.\n    A ||--o{ B : x\n    A {\n        int id PK\n        text name\n    }\n    %% rule name_set invariant on A.name: #draft Every `A` has a name.\n    %% rule name_set why: Lists show it.\n    %% rule name_set accepts: name \"x\"\n    %% rule core_kept transition on #core: A core entity is never deleted.\n    %% rule all_ids definition: An id is a whole number.\n";
+
+    /// How many labels on screen say exactly `text`.
+    fn shown(h: &Harness<'static, ErApp>, text: &str) -> usize {
+        use egui_kittest::kittest::Queryable as _;
+        h.query_all_by_label(text).count()
+    }
+
+    #[test]
+    fn rules_reach_the_scene_and_the_details_panel_shows_them() {
+        let mut h = headless(Some(Source::View(text("m.mmd", RULES))));
+        h.run_steps(2);
+        let (a, b) = (idx(&h, "A"), idx(&h, "B"));
+        let scene = h.state().scene.as_ref().unwrap();
+        assert_eq!(scene.diagram.rules.rules.len(), 3);
+        assert!(scene.findings.is_empty(), "{:?}", scene.findings);
+        assert_eq!(scene.rules.of_entity[a].len(), 2);
+        assert!(scene.rules.of_entity[b].is_empty());
+        assert!(h.state().status.ends_with("· 3 rules"), "{}", h.state().status);
+        // Nothing selected: the rules about the whole model.
+        assert_eq!((shown(&h, "all_ids"), shown(&h, "name_set")), (1, 0));
+        h.state_mut().selected = Some(NodeRef::Entity(a));
+        h.run_steps(2);
+        assert_eq!((shown(&h, "all_ids"), shown(&h, "name_set"), shown(&h, "core_kept")), (0, 1, 1));
+        assert_eq!(shown(&h, "why: Lists show it."), 1);
+        h.state_mut().selected = Some(NodeRef::Entity(b));
+        h.run_steps(2);
+        assert_eq!(shown(&h, "name_set"), 0, "B has no rules");
+    }
+
+    #[test]
+    fn rule_issues_show_in_the_status_line() {
+        let broken = RULES.replace("on A.name", "on A.nam");
+        let mut h = headless(Some(Source::View(text("m.mmd", &broken))));
+        h.run_steps(2);
+        let app = h.state();
+        assert!(app.status.ends_with("· 3 rules · 1 issue"), "{}", app.status);
+        let f = &app.scene.as_ref().unwrap().findings[0];
+        assert_eq!((f.code.name(), f.line, f.rule.as_deref()), ("unknown-field", 7, Some("name_set")));
+        assert!(f.message.contains("did you mean `name`"), "{}", f.message);
     }
 }

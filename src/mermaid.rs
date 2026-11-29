@@ -190,6 +190,8 @@ pub enum Item {
     Describe { id: String, text: String },
     /// `%% group Name: A, B`.
     Group { name: String, members: Vec<String> },
+    /// A business rule line: `%% rule …` (see [`crate::rules`]).
+    Rule(crate::rules::Directive),
     /// Blank lines, comments, front matter, keywords the navigator ignores.
     Skip,
     /// A line that could not be read: the warning.
@@ -261,7 +263,7 @@ fn scan_line(
             };
         }
         let Some(group) = directive(rest, "group") else {
-            return Item::Skip;
+            return crate::rules::directive(rest).map_or(Item::Skip, Item::Rule);
         };
         let Some((name, members)) = group.split_once(':') else {
             return Item::Bad(format!("group directive without `:` — `{rest}`"));
@@ -349,16 +351,28 @@ pub fn parse(src: &str) -> Diagram {
         }
         e
     };
+    let mut rule_lines: Vec<(usize, crate::rules::Directive)> = Vec::new();
+    // Whether an entity block is open, and the rule lines written inside one.
+    let (mut open, mut in_block) = (false, Vec::new());
     for s in scan(src) {
         match s.item {
-            Item::Erd | Item::Skip | Item::Close => {}
-            Item::Header { id, label, inline, .. } => {
+            Item::Erd | Item::Skip => {}
+            Item::Close => open = false,
+            Item::Header { id, label, inline, closes } => {
                 let e = set_label(&mut d, &id, label);
                 d.entities[e].attributes.extend(inline);
+                open = !closes;
             }
-            Item::Field { id, attr, .. } => {
+            Item::Field { id, attr, closes } => {
                 let e = d.ensure_entity(&id);
                 d.entities[e].attributes.push(attr);
+                open &= !closes;
+            }
+            Item::Rule(dir) => {
+                if open && dir.is_rule_line() {
+                    in_block.push(s.line);
+                }
+                rule_lines.push((s.line, dir));
             }
             Item::Bare { id, label } => {
                 set_label(&mut d, &id, label);
@@ -381,7 +395,11 @@ pub fn parse(src: &str) -> Diagram {
                 Some(g) => g.members.extend(members),
                 None => d.groups.push(GroupDef { name, members }),
             },
-            Item::Bad(w) | Item::BadClose(w) => d.warnings.push(w),
+            Item::Bad(w) => d.warnings.push(w),
+            Item::BadClose(w) => {
+                open = false;
+                d.warnings.push(w);
+            }
         }
     }
 
@@ -416,7 +434,34 @@ pub fn parse(src: &str) -> Diagram {
             }
         }
     }
+    let mut rules = crate::rules::fold(rule_lines, &d);
+    rules.misplaced(in_block, stray_rule_lines(src));
+    d.rules = rules;
     d
+}
+
+/// The lines of a Markdown text that read as rule lines but stand outside every code fence, where
+/// nothing reads them. None when the text has no fenced ER diagram.
+fn stray_rule_lines(text: &str) -> Vec<usize> {
+    let text = without_bom(text);
+    let lines: Vec<&str> = text.lines().collect();
+    let blocks = er_blocks(text);
+    if blocks.len() == 1 && blocks[0] == (0..lines.len()) {
+        return Vec::new();
+    }
+    let (mut fenced, mut stray) = (false, Vec::new());
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if t.starts_with("```") {
+            fenced = !fenced;
+        } else if !fenced
+            && let Some(rest) = t.strip_prefix("%%")
+            && crate::rules::directive(rest.trim()).is_some_and(|d| d.is_rule_line())
+        {
+            stray.push(i);
+        }
+    }
+    stray
 }
 
 /// `group …` / `@group …` → the text after the keyword.
@@ -655,6 +700,14 @@ mod tests {
         let items = scan("erDiagram\nA { int x }\nB {\n int y }\n");
         assert!(matches!(&items[1].item, Item::Header { inline: Some(a), closes: true, .. } if a.name == "x"));
         assert!(matches!(&items[3].item, Item::Field { closes: true, .. }));
+    }
+
+    #[test]
+    fn scan_reads_rule_lines_and_leaves_other_comments() {
+        let items = scan("erDiagram\n%% rule aaa invariant on A: A.\n%% a comment\n%% group G: A\nA\n");
+        assert!(matches!(&items[1].item, Item::Rule(crate::rules::Directive::Rule { id, .. }) if id == "aaa"));
+        assert_eq!(items[2].item, Item::Skip);
+        assert!(matches!(&items[3].item, Item::Group { name, .. } if name == "G"));
     }
 
     #[test]

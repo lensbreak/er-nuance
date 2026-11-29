@@ -210,6 +210,10 @@ pub struct Scene {
     pub timeline: Option<timeline::Layout>,
     /// Roadmaps: muting and flags.
     pub analysis: roadmap::Analysis,
+    /// Which business rules reach which entity and field.
+    pub rules: crate::rules::Index,
+    /// What is wrong with the business rules.
+    pub findings: Vec<crate::rules::Finding>,
     /// Roadmaps: where each open ticket was put (x absolute, y from its row's top), kept while
     /// its epic is collapsed.
     floating: Vec<Option<Pos2>>,
@@ -313,9 +317,13 @@ impl Scene {
             diff,
             timeline: None,
             analysis: roadmap::Analysis::default(),
+            rules: crate::rules::Index::default(),
+            findings: Vec::new(),
             floating: Vec::new(),
         };
         scene.analysis = roadmap::analyze(&scene.diagram);
+        scene.rules = crate::rules::index(&scene.diagram);
+        scene.findings = crate::rules::check(&scene.diagram);
         scene.place(saved);
         scene
     }
