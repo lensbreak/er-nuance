@@ -323,7 +323,11 @@ impl Scene {
         };
         scene.analysis = roadmap::analyze(&scene.diagram);
         scene.rules = crate::rules::index(&scene.diagram);
-        scene.findings = crate::rules::check(&scene.diagram);
+        // In diff mode the findings are those of the new version: see `DiffMarks::findings`.
+        scene.findings = match &scene.diff {
+            Some(d) => d.findings.clone(),
+            None => crate::rules::check(&scene.diagram),
+        };
         scene.place(saved);
         scene
     }

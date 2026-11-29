@@ -299,13 +299,16 @@ pub struct Finding {
     pub line: usize,
     /// The id of the rule it is about, if it is about one.
     pub rule: Option<String>,
+    /// The id of the entity to look at, if there is one: where its rule is filed (else the first
+    /// entity the rule reaches), or the entity of its lifecycle. [`check`] fills it in.
+    pub entity: Option<String>,
     /// What is wrong and how to fix it.
     pub message: String,
 }
 
 impl Finding {
     pub(crate) fn new(code: Code, line: usize, message: impl Into<String>) -> Self {
-        Finding { code, line, rule: None, message: message.into() }
+        Finding { code, line, rule: None, entity: None, message: message.into() }
     }
 
     pub(crate) fn about(mut self, rule: &Rule) -> Self {
@@ -824,7 +827,7 @@ pub(crate) fn fold(lines: Vec<(usize, Directive)>, d: &Diagram) -> Rules {
     let mut out = Rules::default();
     // (code, line, the rule it is about, message)
     let mut found = |code, line, rule: Option<&str>, message: String| {
-        out.problems.push(Finding { code, line, rule: rule.map(str::to_owned), message });
+        out.problems.push(Finding { code, line, rule: rule.map(str::to_owned), entity: None, message });
     };
     let mut rules: Vec<Rule> = Vec::new();
     for (line, dir) in &lines {
@@ -1078,6 +1081,10 @@ pub fn check(d: &Diagram) -> Vec<Finding> {
         }
     }
     out.sort_by_key(|f| f.line);
+    let ix = index(d);
+    for f in &mut out {
+        f.entity = entity_of(d, &ix, f).map(|e| d.entities[e].id.clone());
+    }
     out
 }
 
@@ -1124,7 +1131,7 @@ impl Index {
 
 /// The entity to look at for a finding: the one its rule is filed on (else the first it reaches),
 /// or the one its lifecycle is about.
-pub fn entity_of(d: &Diagram, ix: &Index, f: &Finding) -> Option<usize> {
+fn entity_of(d: &Diagram, ix: &Index, f: &Finding) -> Option<usize> {
     let Some(id) = &f.rule else {
         let on_line = |l: &&Lifecycle| l.line == f.line || l.transitions.iter().any(|t| t.line == f.line);
         return d.entity_index(&d.rules.lifecycles.iter().find(on_line)?.entity);

@@ -749,6 +749,8 @@ impl ErApp {
                 let parts: Vec<String> = [
                     summary("entities", d.entity_counts()),
                     summary("relationships", d.relationship_counts()),
+                    summary("rules", d.rule_counts()),
+                    summary("lifecycles", d.lifecycle_counts()),
                 ]
                 .into_iter()
                 .flatten()
@@ -758,7 +760,13 @@ impl ErApp {
                 } else {
                     parts.join(" · ")
                 };
-                format!("{old} → {new} · {changes}{warnings}")
+                // What the checker says about the rules of the new version.
+                let issues = match scene.findings.len() {
+                    0 => String::new(),
+                    1 => " · 1 issue".to_owned(),
+                    n => format!(" · {n} issues"),
+                };
+                format!("{old} → {new} · {changes}{issues}{warnings}")
             }
             _ if scene.is_roadmap() => {
                 let rm = scene.diagram.roadmap.as_ref().expect("a roadmap");
@@ -2358,14 +2366,21 @@ impl ErApp {
 
         // Diff mode: the changes get their own resizable, separately scrolling part on top.
         if let Some(d) = &scene.diff {
+            let rules = d.rules.iter().chain(&d.lifecycles);
             let rows = d.entities.iter().filter(|e| e.status.differs()).count()
                 + d.relationships
                     .iter()
                     .filter(|r| r.status.differs())
-                    .count();
+                    .count()
+                + rules.filter(|r| r.status.differs()).count();
+            // The issues of the new version are listed below the changes, under their own title.
+            let issues = match scene.findings.len() {
+                0 => 0,
+                n => n + 1,
+            };
             let row_h = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
             let avail = ui.available_height();
-            let fit = (rows.max(1) + 1) as f32 * row_h + 12.0;
+            let fit = (rows.max(1) + issues + 1) as f32 * row_h + 12.0;
             // Keyed by the compared pair: a new diff starts at its fitted size.
             egui::Panel::top(egui::Id::new(("changes", self.diff_labels())))
                 .resizable(true)
@@ -2378,7 +2393,7 @@ impl ErApp {
                         .id_salt("changes")
                         .auto_shrink(false)
                         .show(ui, |ui| {
-                            changes_list(ui, scene, d, self.selected, actions);
+                            changes_list(ui, scene, d, self.selected, self.rule, actions);
                         });
                 });
             ui.add_space(4.0);
@@ -2925,7 +2940,9 @@ impl ErApp {
             if let Some(scene) = &self.scene
                 && !(scene.diagram.warnings.is_empty() && scene.findings.is_empty())
             {
-                let findings = scene.findings.iter().map(|f| f.text());
+                // Diff mode: warnings say which version they are about, and so do the findings.
+                let version = if scene.diff.is_some() { "new: " } else { "" };
+                let findings = scene.findings.iter().map(|f| format!("{version}{}", f.text()));
                 let all: Vec<String> = scene.diagram.warnings.iter().cloned().chain(findings).collect();
                 ui.label(RichText::new("⚠").color(ui.visuals().warn_fg_color))
                     .on_hover_text(all.join("\n"));
@@ -3150,7 +3167,7 @@ fn change_targets(scene: &Scene) -> Vec<usize> {
         // A plain ER diagram: the entities its rule issues are about.
         let mut v: Vec<usize> = Vec::new();
         for f in &scene.findings {
-            if let Some(e) = crate::rules::entity_of(&scene.diagram, &scene.rules, f)
+            if let Some(e) = f.entity.as_deref().and_then(|id| scene.diagram.entity_index(id))
                 && !v.contains(&e)
             {
                 v.push(e);
@@ -3373,6 +3390,7 @@ fn changes_list(
     scene: &Scene,
     d: &DiffMarks,
     selected: Option<NodeRef>,
+    rule: Option<usize>,
     actions: &mut Vec<Action>,
 ) {
     let ents: Vec<usize> = (0..d.entities.len())
@@ -3381,7 +3399,7 @@ fn changes_list(
     let rels: Vec<usize> = (0..d.relationships.len())
         .filter(|&r| d.relationships[r].status.differs())
         .collect();
-    if ents.is_empty() && rels.is_empty() {
+    if d.is_identical() {
         ui.label(RichText::new("No differences.").weak());
     }
     for e in ents {
@@ -3421,6 +3439,13 @@ fn changes_list(
         if r.clicked() {
             actions.push(Action::Reveal(rel.a));
         }
+    }
+    rule_view::changes(ui, scene, d, rule, actions);
+    if !scene.findings.is_empty() {
+        ui.add_space(4.0);
+        let title = format!("Issues in the new version ({})", scene.findings.len());
+        ui.label(RichText::new(title).strong());
+        rule_view::issues(ui, scene, actions);
     }
 }
 
@@ -5229,6 +5254,42 @@ mod screenshots {
     }
 
     #[test]
+    fn diff_mode_lists_rule_changes_and_the_issues_of_the_new_version() {
+        let new = RULES
+            .replace("Every `A` has a name.", "Every `A` has a short name.")
+            .replace("on #core", "on #cor")
+            .replace("draft --> dropped", "draft --> gone");
+        let mut h = headless(Some(Source::Diff { old: text("old.mmd", RULES), new: text("new.mmd", &new) }));
+        h.run_steps(2);
+        assert_eq!(h.state().status, "old.mmd → new.mmd · entities ~1 · rules ~2 · lifecycles ~1 · 1 issue");
+        for row in ["Changes (4)  —  N / Shift+N", "~ A", "~ rule name_set", "~ rule core_kept", "~ lifecycle A.name", "Issues in the new version (1)", "11: unknown-tag · core_kept"] {
+            assert_eq!(shown(&h, row), 1, "{row}");
+        }
+        // The rule about a tag changed, but only the entity that a changed rule names is a changed entity.
+        let (a, b) = (idx(&h, "A"), idx(&h, "B"));
+        let ctx = h.ctx.clone();
+        h.state_mut().apply(&ctx, Action::NextChange(true), 0.0);
+        assert_eq!(h.state().selected, Some(NodeRef::Entity(a)));
+        h.state_mut().apply(&ctx, Action::NextChange(true), 0.0);
+        assert_eq!(h.state().selected, Some(NodeRef::Entity(a)), "B is the same");
+        assert_eq!(h.state().scene.as_ref().unwrap().entity_status(b), Status::Same);
+        h.run_steps(2);
+        for line in ["rule changed: name_set (statement)", "~ name_set", "changed: statement", "was: Every A has a name.", "~ Lifecycle of name", "changed: +draft → gone, −draft → dropped"] {
+            assert_eq!(shown(&h, line), 1, "{line}");
+        }
+        // A rule row selects the rule: what it reaches is outlined, and the panel shows the rule.
+        let core = h.state().scene.as_ref().unwrap().diagram.rules.rules.iter().position(|r| r.id == "core_kept").unwrap();
+        h.state_mut().apply(&ctx, Action::SelectRule(Some(core)), 0.0);
+        h.run_steps(2);
+        assert_eq!((shown(&h, "Selected rule"), shown(&h, "changed: targets"), shown(&h, "Reaches (0)")), (1, 1, 1));
+        // The same file on both sides: nothing differs, rules included.
+        let mut h = headless(Some(Source::Diff { old: text("old.mmd", RULES), new: text("new.mmd", RULES) }));
+        h.run_steps(2);
+        assert_eq!(h.state().status, "old.mmd → new.mmd · no differences");
+        assert_eq!(shown(&h, "No differences."), 1);
+    }
+
+    #[test]
     #[ignore = "needs a GPU; writes PNGs for manual inspection"]
     fn render_rules() {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/screenshots/rules");
@@ -5259,6 +5320,28 @@ mod screenshots {
         shot(&mut h, "4-rule-selected");
         h.state_mut().apply(&ctx, Action::FocusRule(r), 0.0);
         shot(&mut h, "5-rule-focused");
+
+        // Diff mode: a changed statement, a changed table (which opens a gap), a lifecycle that
+        // lost a transition, a removed rule.
+        let new = crate::source::EXAMPLE
+            .replace("never exceeds `PAYMENT.amount`.", "never exceeds `PAYMENT.amount` less the fees.")
+            .replace("points>=5000 => tier=gold", "points>=6000 => tier=gold")
+            .replace("    %% lifecycle PAYMENT.status: pending --> failed\n", "")
+            .replace("    %% rule category_tree invariant on CATEGORY.parent_id: A category is never its own ancestor.\n", "");
+        let mut h = Harness::builder()
+            .with_size(vec2(1480.0, 920.0))
+            .wgpu()
+            .build_eframe(|cc| ErApp::new(cc, Some(Source::Diff { old: Side::example(), new: text("new.mmd", &new) })));
+        h.run_steps(30);
+        let ctx = h.ctx.clone();
+        // PAYMENT, REFUND, LOYALTY_ACCOUNT and CATEGORY are named by what differs; the issue is the gap.
+        assert_eq!(h.state().status, "commerce.mmd → new.mmd · entities ~4 · rules −1 ~2 · lifecycles ~1 · 1 issue");
+        let payment = entity(&h, "PAYMENT");
+        h.state_mut().apply(&ctx, Action::Reveal(payment), 0.0);
+        shot(&mut h, "6-diff-payment");
+        let account = entity(&h, "LOYALTY_ACCOUNT");
+        h.state_mut().apply(&ctx, Action::Reveal(account), 0.0);
+        shot(&mut h, "7-diff-decision");
     }
 
     #[test]

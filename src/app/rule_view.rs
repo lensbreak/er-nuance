@@ -3,8 +3,9 @@
 
 use egui::RichText;
 
-use super::{Action, description_job};
+use super::{Action, description_job, status_text};
 use crate::canvas::Palette;
+use crate::diff::{DiffMarks, Status};
 use crate::model::Diagram;
 use crate::rules::{Severity, Target, Via};
 use crate::scene::Scene;
@@ -38,9 +39,15 @@ pub(super) fn entity_rules(ui: &mut egui::Ui, scene: &Scene, e: usize, actions: 
 /// The lifecycles of the fields of entity `e`: where a status starts, and what can follow what.
 pub(super) fn lifecycles(ui: &mut egui::Ui, scene: &Scene, e: usize) {
     let id = &scene.diagram.entities[e].id;
-    for lc in scene.diagram.rules.lifecycles.iter().filter(|l| l.entity == *id) {
+    for (l, lc) in scene.diagram.rules.lifecycles.iter().enumerate().filter(|(_, l)| l.entity == *id) {
+        // Diff mode: how this lifecycle differs.
+        let mark = scene.diff.as_ref().and_then(|d| d.lifecycles.get(l));
+        let status = mark.map_or(Status::Same, |m| m.status);
         ui.separator();
-        ui.label(RichText::new(format!("Lifecycle of {}", lc.field)).strong());
+        ui.label(status_text(ui, format!("{} Lifecycle of {}", status.sign(), lc.field).trim_start(), status).strong());
+        if let Some(what) = mark.and_then(|m| m.note.as_ref()) {
+            ui.label(status_text(ui, format!("changed: {what}"), Status::Changed));
+        }
         if !lc.initial.is_empty() {
             ui.label(RichText::new(format!("starts as {}", lc.initial.join(", "))).weak());
         }
@@ -79,26 +86,10 @@ pub(super) fn model_rules(ui: &mut egui::Ui, scene: &Scene, actions: &mut Vec<Ac
 /// The left panel's part for rules: what is wrong with them, then every rule. A click on a rule
 /// selects it (the canvas outlines what it reaches), a double-click opens only its groups.
 pub(super) fn rules_panel(ui: &mut egui::Ui, scene: &Scene, selected: Option<usize>, actions: &mut Vec<Action>) {
-    let pal = Palette::new(ui.visuals().dark_mode);
     let rules = &scene.diagram.rules.rules;
     if !scene.findings.is_empty() {
         ui.label(RichText::new(format!("Issues ({})  —  N / Shift+N", scene.findings.len())).strong());
-        for f in &scene.findings {
-            let about = f.rule.as_deref().map(|id| format!(" · {id}")).unwrap_or_default();
-            let text = RichText::new(format!("{}: {}{about}", f.line + 1, f.code.name()));
-            let text = match f.code.severity() {
-                Severity::Error => text.color(pal.removed),
-                Severity::Warning => text.color(pal.changed),
-                Severity::Note => text.weak(),
-            };
-            if ui.selectable_label(false, text).on_hover_text(&f.message).clicked() {
-                let rule = f.rule.as_ref().and_then(|id| rules.iter().position(|r| r.id == *id));
-                match crate::rules::entity_of(&scene.diagram, &scene.rules, f) {
-                    Some(e) => actions.push(Action::Reveal(e)),
-                    None => actions.extend(rule.map(|r| Action::SelectRule(Some(r)))),
-                }
-            }
-        }
+        issues(ui, scene, actions);
         ui.add_space(4.0);
     }
     ui.label(RichText::new(format!("Rules ({})", rules.len())).strong());
@@ -110,6 +101,56 @@ pub(super) fn rules_panel(ui: &mut egui::Ui, scene: &Scene, selected: Option<usi
             actions.push(Action::FocusRule(r));
         } else if resp.clicked() {
             actions.push(Action::SelectRule((!on).then_some(r)));
+        }
+    }
+}
+
+/// A row per finding: its line, its code and the rule it is about. A click reveals the entity to
+/// look at, or selects the rule when there is none.
+pub(super) fn issues(ui: &mut egui::Ui, scene: &Scene, actions: &mut Vec<Action>) {
+    let pal = Palette::new(ui.visuals().dark_mode);
+    for f in &scene.findings {
+        let about = f.rule.as_deref().map(|id| format!(" · {id}")).unwrap_or_default();
+        let text = RichText::new(format!("{}: {}{about}", f.line + 1, f.code.name()));
+        let text = match f.code.severity() {
+            Severity::Error => text.color(pal.removed),
+            Severity::Warning => text.color(pal.changed),
+            Severity::Note => text.weak(),
+        };
+        if ui.selectable_label(false, text).on_hover_text(&f.message).clicked() {
+            let rule = f.rule.as_ref().and_then(|id| scene.diagram.rules.rules.iter().position(|r| r.id == *id));
+            match f.entity.as_deref().and_then(|id| scene.diagram.entity_index(id)) {
+                Some(e) => actions.push(Action::Reveal(e)),
+                None => actions.extend(rule.map(|r| Action::SelectRule(Some(r)))),
+            }
+        }
+    }
+}
+
+/// Diff mode: a row per rule and per lifecycle that differs. A click selects the rule (the canvas
+/// outlines what it reaches), or reveals the entity of the lifecycle.
+pub(super) fn changes(ui: &mut egui::Ui, scene: &Scene, d: &DiffMarks, selected: Option<usize>, actions: &mut Vec<Action>) {
+    let rules = &scene.diagram.rules;
+    for (r, mark) in d.rules.iter().enumerate().filter(|(_, m)| m.status.differs()) {
+        let rule = &rules.rules[r];
+        let text = status_text(ui, format!("{} rule {}", mark.status.sign(), rule.id), mark.status);
+        let hover = match &mark.note {
+            Some(what) => format!("changed: {what}\n\n{}", rule.text),
+            None => rule.text.clone(),
+        };
+        if ui.selectable_label(selected == Some(r), text).on_hover_text(hover).clicked() {
+            actions.push(Action::SelectRule((selected != Some(r)).then_some(r)));
+        }
+    }
+    for (l, mark) in d.lifecycles.iter().enumerate().filter(|(_, m)| m.status.differs()) {
+        let lc = &rules.lifecycles[l];
+        let text = status_text(ui, format!("{} lifecycle {}.{}", mark.status.sign(), lc.entity, lc.field), mark.status);
+        let mut resp = ui.selectable_label(false, text);
+        if let Some(what) = &mark.note {
+            resp = resp.on_hover_text(what);
+        }
+        if resp.clicked() {
+            actions.extend(scene.diagram.entity_index(&lc.entity).map(Action::Reveal));
         }
     }
 }
@@ -141,15 +182,27 @@ fn target_entity(d: &Diagram, t: &Target) -> Option<usize> {
 fn rule_card(ui: &mut egui::Ui, scene: &Scene, r: usize, actions: &mut Vec<Action>) {
     let d = &scene.diagram;
     let rule = &d.rules.rules[r];
+    // Diff mode: how this rule differs.
+    let mark = scene.diff.as_ref().and_then(|d| d.rules.get(r));
+    let status = mark.map_or(Status::Same, |m| m.status);
     ui.add_space(2.0);
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(&rule.id).monospace().strong());
+        ui.label(status_text(ui, format!("{} {}", status.sign(), rule.id).trim_start(), status).monospace().strong());
         ui.label(RichText::new(rule.kind.name()).weak());
         for tag in &rule.tags {
             ui.label(RichText::new(format!("#{tag}")).weak());
         }
     });
+    if let Some(what) = mark.and_then(|m| m.note.as_ref()) {
+        ui.label(status_text(ui, format!("changed: {what}"), Status::Changed));
+    }
     ui.label(description_job(ui, &rule.text, ui.available_width()));
+    if let Some(was) = mark.and_then(|m| m.was.as_ref()) {
+        // The old statement, with its markup, in the colour of a change.
+        let changed = Palette::new(ui.visuals().dark_mode).changed;
+        let size = egui::TextStyle::Body.resolve(ui.style()).size;
+        ui.label(crate::richtext::job(&format!("was: {was}"), size, changed, changed, ui.available_width()));
+    }
     if !rule.targets.is_empty() {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("on").weak());

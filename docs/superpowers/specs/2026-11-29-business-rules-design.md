@@ -179,10 +179,14 @@ without `on`, `->` for `-->`, spaces or `==` in a condition, `else` for `otherwi
 ## Diff semantics
 
 - Rules match by id, lifecycles by entity and field. Kind, targets, text, tags, why, examples and
-  cases are compared; the line is not, so moving lines is no change.
-- A differing rule adds a note to each entity it targets directly, which makes a `Same` entity
-  `Changed`. Model-wide, tag and group rules appear in the Changes list only; `is_identical` counts
-  them. An entity that gains or loses a tag says which rules now reach it.
+  cases are compared; the line is not, so moving lines is no change. Neither is the order of a
+  rule's tags, of the cases of a table or of the transitions of a lifecycle.
+- A changed rule says which parts changed and keeps its old statement; a changed lifecycle lists
+  the transitions that came and went.
+- A differing rule adds a note to each entity it names (a target, a mention, a field of its
+  table), which makes a `Same` entity `Changed`. Model-wide, tag and group rules appear in the
+  Changes list only; `is_identical` counts them. An entity that gains or loses a tag or a group
+  says which rules now apply to it.
 
 ## CLI
 

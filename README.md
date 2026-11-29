@@ -189,9 +189,15 @@ ernuance diff schema.mmd --staged          # HEAD → index
 ```
 
 The comparison is structural: entities match by id, fields by name, relationships by their two
-entities and label. Reordering, whitespace and comments make no difference, and a renamed entity
-shows as removed + added. git is read through [gitoxide](https://github.com/GitoxideLabs/gitoxide),
-so no `git` binary is needed.
+entities and label, rules by id, lifecycles by field. Reordering, whitespace and other comments
+make no difference, and a renamed entity shows as removed + added. git is read through
+[gitoxide](https://github.com/GitoxideLabs/gitoxide), so no `git` binary is needed.
+
+Business rules are compared too. A rule that was added, removed or changed is listed with the
+changes and says what changed (statement, targets, cases, …); the entities it names become changed
+entities, while a rule about a tag, a group or the whole model is listed only. An entity that gains
+or loses a tag or a group says which rules now apply to it. The issues shown are those of the new
+version.
 
 To use it for any git diff (branches, stashes, PR ranges), register it as a difftool once:
 
