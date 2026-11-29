@@ -234,6 +234,42 @@ pub enum Code {
 }
 
 impl Code {
+    /// Every code, in the order of the reference.
+    #[cfg(test)]
+    const ALL: [Self; 31] = [
+        Self::Malformed,
+        Self::UnknownKind,
+        Self::DuplicateRule,
+        Self::UnknownRule,
+        Self::UnknownEntity,
+        Self::UnknownField,
+        Self::UnknownTag,
+        Self::UnknownGroup,
+        Self::UnknownOption,
+        Self::ValueConflict,
+        Self::NotADecision,
+        Self::UnknownName,
+        Self::AmbiguousName,
+        Self::OutputsDiffer,
+        Self::NotNumeric,
+        Self::ConflictingCases,
+        Self::ExampleMismatch,
+        Self::OverlappingCases,
+        Self::Gap,
+        Self::DeadCase,
+        Self::DecisionWithoutCases,
+        Self::NotAnalysed,
+        Self::StaleMention,
+        Self::NoInitialState,
+        Self::UnusedOption,
+        Self::UnreachableState,
+        Self::WrappedLine,
+        Self::DetachedLine,
+        Self::UnknownDirective,
+        Self::OutsideDiagram,
+        Self::InsideBlock,
+    ];
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Malformed => "malformed",
@@ -435,7 +471,7 @@ fn check_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-const SHAPE: &str = "a rule line is `%% rule <id> <kind> [on <target>, …]: <statement>`";
+const SHAPE: &str = "a rule line is `%% rule <id> <kind> [on <target>, ...]: <statement>`";
 
 /// A line that starts with `%% rule `: the text after the keyword.
 fn rule_line(tail: &str) -> Directive {
@@ -453,7 +489,7 @@ fn rule_line(tail: &str) -> Directive {
         // `%% rule of thumb: …` is a comment; `%% rule invariant refund_cap on …` is a slip.
         return match word(1) {
             Some(second) if Kind::parse(id).is_some() => {
-                Bad(format!("the id comes before the kind: `%% rule {second} {id} …`"))
+                Bad(format!("the id comes before the kind: `%% rule {second} {id} ...`"))
             }
             Some(second) if known(second) => Bad(why),
             _ => Near(format!("a comment that starts with `rule`; {SHAPE}")),
@@ -500,7 +536,7 @@ fn rule_line(tail: &str) -> Directive {
     }
     let targets = match on {
         None if head.len() > 2 => {
-            return Bad(format!("targets need `on`: `%% rule {id} {second} on {}: …`", head[2..].join(" ")));
+            return Bad(format!("targets need `on`: `%% rule {id} {second} on {}: ...`", head[2..].join(" ")));
         }
         None => Vec::new(),
         Some(i) if i != 2 => {
@@ -874,10 +910,10 @@ pub(crate) fn fold(lines: Vec<(usize, Directive)>, d: &Diagram) -> Rules {
             Directive::Loose { word, id } => {
                 if rules.iter().any(|r| r.id == *id) {
                     let fix = match DETAILS.contains(&word.as_str()) {
-                        true => format!("write `%% rule {id} {word}: …`"),
-                        false => format!("detail lines are `%% rule {id} <{}>: …`", DETAILS.join("|")),
+                        true => format!("write `%% rule {id} {word}: ...`"),
+                        false => format!("detail lines are `%% rule {id} <{}>: ...`", DETAILS.join("|")),
                     };
-                    found(UnknownDirective, line, Some(id.as_str()), format!("`%% {word} {id}: …` is not read as part of rule `{id}`: {fix}"));
+                    found(UnknownDirective, line, Some(id.as_str()), format!("`%% {word} {id}: ...` is not read as part of rule `{id}`: {fix}"));
                 }
                 continue;
             }
@@ -1241,6 +1277,22 @@ mod tests {
 
     fn codes(d: &Diagram) -> Vec<&'static str> {
         check(d).iter().map(|f| f.code.name()).collect()
+    }
+
+    #[test]
+    fn the_reference_names_every_keyword_and_every_code() {
+        let guide = include_str!("../docs/rules.md");
+        let words = Kind::ALL.map(Kind::name).into_iter().chain(DETAILS).chain(RESERVED).chain(["rule", "lifecycle"]);
+        for word in words {
+            assert!(guide.contains(&format!("`{word}`")), "{word}");
+        }
+        // `Code::ALL` is complete if its last entry is the last variant.
+        assert_eq!(Code::ALL.len(), Code::InsideBlock as usize + 1);
+        for (i, code) in Code::ALL.into_iter().enumerate() {
+            assert_eq!(code as usize, i);
+            let row = format!("| `{}` | {} |", code.name(), code.severity().name());
+            assert!(guide.contains(&row), "the table of codes lacks: {row}");
+        }
     }
 
     const FIRST: usize = 14;

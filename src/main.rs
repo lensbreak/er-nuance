@@ -7,6 +7,8 @@ mod cli;
 mod decision;
 mod diff;
 mod editor;
+#[cfg(not(target_arch = "wasm32"))]
+mod export;
 mod flowchart;
 mod grouping;
 mod layout;
@@ -40,6 +42,7 @@ fn main() -> eframe::Result {
     let initial = match launch {
         cli::Launch::View(path) => path.map(|p| source::Source::View(source::Side::File(p))),
         cli::Launch::Diff { old, new } => Some(source::Source::Diff { old, new }),
+        cli::Launch::Print(printed) => std::process::exit(printed.emit()),
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

@@ -684,7 +684,11 @@ pub(crate) fn check(d: &Diagram, rule: &Rule, out: &mut Vec<Finding>) {
         }
     }
     if let (n, Some(at)) = gaps {
-        let more = if n > 1 { format!(" (and {} more combinations)", n - 1) } else { String::new() };
+        let more = match n - 1 {
+            0 => String::new(),
+            1 => " (and 1 more combination)".to_owned(),
+            more => format!(" (and {more} more combinations)"),
+        };
         found(Gap, rule.line, format!("no case of `{}` matches {at}{more}, and there is no `otherwise`", rule.id));
     }
     for (c, _) in hit.iter().enumerate().filter(|(c, hit)| !**hit && !cases[*c].otherwise) {
@@ -771,10 +775,10 @@ fn unit_hint(l: &Lit) -> String {
     let digits = unsigned.chars().take_while(|c| c.is_ascii_digit() || *c == '.').count();
     match &unsigned[digits..] {
         "" => String::new(),
-        "%" => ": write the fraction (`0.19`) or name the outcome `…_percent`".to_owned(),
+        "%" => ": write the fraction (`0.19`) or name the outcome `<name>_percent`".to_owned(),
         t if t.starts_with('-') => ": a range is `lo..hi`".to_owned(),
         t if t.starts_with([',', '\'', '_']) => ": write numbers without separators, with `.` for decimals".to_owned(),
-        t if t.chars().all(char::is_alphabetic) => format!(": put the unit in the name (`…_{t}`), or quote the value"),
+        t if t.chars().all(char::is_alphabetic) => format!(": put the unit in the name (`<name>_{t}`), or quote the value"),
         _ => ": write a plain number or quote the value".to_owned(),
     }
 }

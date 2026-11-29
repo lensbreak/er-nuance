@@ -142,7 +142,10 @@ relies on the first match.
 
 ## What the checker reports
 
-`ernuance check FILE` prints `FILE:LINE: severity[code]: message`.
+`ernuance check FILE` prints `FILE:LINE: severity[code]: message` for each finding and ends with a
+line that sums up. What the parser could not read of the diagram itself is printed too, as
+`warning[diagram]`. `--format json` prints one document instead: `version`, `file`, the counts, and
+`findings`, each with `line`, `severity`, `code`, `rule`, `entity` (where to look) and `message`.
 
 | code | level | meaning |
 |---|---|---|

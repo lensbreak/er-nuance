@@ -1,9 +1,12 @@
 //! Command line: `ernuance [FILE]` views a diagram, `ernuance diff …` compares two versions of one.
+//! `ernuance check` and `ernuance guide` print and exit: no window opens.
 
 use std::path::{Path, PathBuf};
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
+use crate::export;
+use crate::model::Diagram;
 use crate::source::Side;
 use crate::vcs::{self, Rev};
 
@@ -42,12 +45,74 @@ enum Command {
         #[arg(long, alias = "cached")]
         staged: bool,
     },
+    /// Check the business rules of a diagram against its model.
+    ///
+    /// Prints `FILE:LINE: severity[code]: message` for each finding, then a line that sums up.
+    /// Exit status: 0 without errors, 1 with errors (with --deny-warnings: or warnings),
+    /// 2 when the file cannot be read. `ernuance guide` explains the rule lines and the codes.
+    #[command(verbatim_doc_comment)]
+    Check {
+        /// The diagram (.mmd, or Markdown with ```mermaid blocks).
+        file: PathBuf,
+        #[arg(long, value_enum, default_value_t = Format::Text)]
+        format: Format,
+        /// Fail on warnings too.
+        #[arg(long)]
+        deny_warnings: bool,
+        /// Write to FILE as UTF-8 instead of printing (Windows PowerShell re-encodes `>`).
+        #[arg(short, long, value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
+    /// Print the reference for business rules: the lines, the checks, and how coding agents use them.
+    Guide {
+        /// Write to FILE instead of printing.
+        #[arg(short, long, value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum Format {
+    /// One line per finding, for people and terminals.
+    Text,
+    /// One versioned JSON document, for scripts.
+    Json,
 }
 
 #[derive(Debug, PartialEq)]
 pub enum Launch {
     View(Option<PathBuf>),
     Diff { old: Side, new: Side },
+    /// A command that prints and exits: no window opens.
+    Print(Printed),
+}
+
+/// What a command without a window has to say.
+#[derive(Debug, PartialEq)]
+pub struct Printed {
+    pub text: String,
+    /// The file it goes to instead of standard output (`-o FILE`).
+    pub to: Option<PathBuf>,
+    /// The exit status: 1 when the command found what it is there to find.
+    pub status: u8,
+}
+
+impl Printed {
+    /// Writes the text where it goes and returns the exit status of the process.
+    pub fn emit(&self) -> i32 {
+        use std::io::Write as _;
+        match &self.to {
+            Some(path) => {
+                if let Err(e) = std::fs::write(path, &self.text) {
+                    eprintln!("ernuance: cannot write {}: {e}", path.display());
+                    return 2;
+                }
+            }
+            // A reader that stops early (`| head`) closes the pipe: that is not our error.
+            None => drop(std::io::stdout().lock().write_all(self.text.as_bytes())),
+        }
+        i32::from(self.status)
+    }
 }
 
 /// Parses `args` (including the program name). Help, version and usage errors come back as
@@ -65,7 +130,44 @@ where
             second,
             staged,
         }) => resolve_diff(&file, second.as_deref(), staged),
+        Some(Command::Check {
+            file,
+            format,
+            deny_warnings,
+            output,
+        }) => load(&file).map(|(name, d)| {
+            let report = export::Report::new(&name, &d);
+            let failed = report.errors() > 0 || (deny_warnings && report.warnings() > 0);
+            let text = match format {
+                Format::Text => report.text(),
+                Format::Json => report.json(),
+            };
+            printed(text, output, failed)
+        }),
+        Some(Command::Guide { output }) => Ok(printed(export::GUIDE.to_owned(), output, false)),
     })
+}
+
+fn printed(text: String, to: Option<PathBuf>, failed: bool) -> Launch {
+    Launch::Print(Printed {
+        text,
+        to,
+        status: u8::from(failed),
+    })
+}
+
+/// Reads and parses the diagram a command is about: its path as printed, and the diagram.
+/// Like the viewer, it reads what is not UTF-8 as well as it can.
+fn load(file: &Path) -> Result<(String, Diagram), String> {
+    let text = Side::File(file.to_owned()).read()?.unwrap_or_default();
+    // As given on the command line, with `/` everywhere: output is the same on every system.
+    let name = file.to_string_lossy();
+    let name = if cfg!(windows) {
+        name.replace('\\', "/")
+    } else {
+        name.into_owned()
+    };
+    Ok((name, crate::mermaid::parse_any(&text)))
 }
 
 fn resolve_diff(file: &Path, second: Option<&str>, staged: bool) -> Result<Launch, String> {
@@ -221,5 +323,108 @@ mod tests {
     fn usage_errors_go_to_clap() {
         assert!(parse(["ernuance", "diff"]).is_err());
         assert!(parse(["ernuance", "--help"]).is_err());
+        assert!(parse(["ernuance", "check"]).is_err());
+        assert!(parse(["ernuance", "check", "x.mmd", "--format", "xml"]).is_err());
+    }
+
+    fn printed(l: Launch) -> Printed {
+        match l {
+            Launch::Print(p) => p,
+            other => panic!("opens a window: {other:?}"),
+        }
+    }
+
+    const RULED: &str = "erDiagram\n    A {\n        int id PK\n        text name\n    }\n    %% rule name_set invariant on A.name: Every `A` has a name.\n";
+
+    #[test]
+    fn check_prints_findings_and_its_status_says_whether_it_passed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, text: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, text).unwrap();
+            p.to_str().unwrap().to_owned()
+        };
+        let good = file("good.mmd", RULED);
+        let p = printed(run(&["check", &good]).unwrap());
+        assert_eq!((p.status, &p.to), (0, &None));
+        assert!(
+            p.text
+                .ends_with("good.mmd: no findings in 1 rule and 0 lifecycles\n"),
+            "{}",
+            p.text
+        );
+        // An error fails the check; a warning only when asked.
+        let bad = file("bad.mmd", &RULED.replace("on A.name", "on A.nam"));
+        let p = printed(run(&["check", &bad]).unwrap());
+        assert_eq!(p.status, 1);
+        assert!(
+            p.text.contains("bad.mmd:6: error[unknown-field]: "),
+            "{}",
+            p.text
+        );
+        assert!(!p.text.contains('\\'), "paths have `/`: {}", p.text);
+        let warned = file("warned.mmd", &RULED.replace("has a name.", "has a name"));
+        assert_eq!(printed(run(&["check", &warned]).unwrap()).status, 0);
+        let strict = printed(run(&["check", &warned, "--deny-warnings"]).unwrap());
+        assert_eq!(strict.status, 1);
+        // A file that is not there is the caller's mistake: the error path, exit status 2.
+        let missing = file("gone.mmd", "");
+        std::fs::remove_file(&missing).unwrap();
+        assert!(run(&["check", &missing]).unwrap_err().contains("cannot read"));
+        // A roadmap has no rules to check.
+        let roadmap = file("plan.mmd", "flowchart LR\n  a --> b\n");
+        let p = printed(run(&["check", &roadmap]).unwrap());
+        assert_eq!(p.status, 0);
+        assert!(p.text.contains("a roadmap has no business rules"), "{}", p.text);
+    }
+
+    #[test]
+    fn check_reads_what_editors_on_windows_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let broken = RULED.replace("on A.name", "on A.nam");
+        // What is printed after the file name: the same for every encoding of the same text.
+        let found = |bytes: Vec<u8>| -> Vec<String> {
+            let p = dir.path().join("m.mmd");
+            std::fs::write(&p, bytes).unwrap();
+            let text = printed(run(&["check", p.to_str().unwrap()]).unwrap()).text;
+            text.lines()
+                .map(|l| l.rsplit("m.mmd").next().unwrap().to_owned())
+                .collect()
+        };
+        let plain = found(broken.clone().into_bytes());
+        assert!(plain[0].starts_with(":6: error[unknown-field]"), "{plain:?}");
+        assert_eq!(found(broken.replace('\n', "\r\n").into_bytes()), plain);
+        assert_eq!(found(format!("\u{feff}{broken}").into_bytes()), plain);
+        // Latin-1: not UTF-8. The statement is damaged, the rule is still checked.
+        let mut latin1 = broken.replace("Every", "Gr@sse:").into_bytes();
+        let at = latin1.iter().position(|b| *b == b'@').unwrap();
+        latin1[at] = 0xf6;
+        assert_eq!(found(latin1), plain);
+    }
+
+    #[test]
+    fn output_goes_to_a_file_when_asked_and_json_is_one_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let (model, out) = (dir.path().join("m.mmd"), dir.path().join("out/r.json"));
+        std::fs::write(&model, RULED.replace("on A.name", "on A.nam")).unwrap();
+        let args = ["check", model.to_str().unwrap(), "--format", "json", "-o", out.to_str().unwrap()];
+        let p = printed(run(&args).unwrap());
+        assert_eq!((p.status, p.to.as_deref()), (1, Some(out.as_path())));
+        assert_eq!(p.emit(), 2, "the folder does not exist");
+        std::fs::create_dir(out.parent().unwrap()).unwrap();
+        assert_eq!(p.emit(), 1, "written, and the check failed");
+        let json = std::fs::read_to_string(&out).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!((v["version"].as_u64(), v["errors"].as_u64()), (Some(1), Some(1)));
+        assert_eq!(v["findings"][0]["code"].as_str(), Some("unknown-field"));
+    }
+
+    #[test]
+    fn guide_prints_the_reference() {
+        let p = printed(run(&["guide"]).unwrap());
+        assert_eq!((p.status, &p.to), (0, &None));
+        assert!(p.text.starts_with("# Business rules in ER Nuance"));
+        let p = printed(run(&["guide", "-o", "rules.md"]).unwrap());
+        assert_eq!(p.to.as_deref(), Some(Path::new("rules.md")));
     }
 }
