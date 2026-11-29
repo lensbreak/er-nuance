@@ -117,16 +117,47 @@ fn rule_card(ui: &mut egui::Ui, scene: &Scene, r: usize, actions: &mut Vec<Actio
     for why in &rule.why {
         ui.label(RichText::new(format!("why: {why}")).weak());
     }
+    if !rule.cases.is_empty() {
+        cases(ui, r, &crate::decision::table(rule));
+    }
     for ex in &rule.examples {
         ui.label(RichText::new(format!("{}: {}", ex.verdict.word(), ex.text)).weak());
     }
     let pal = Palette::new(ui.visuals().dark_mode);
     for f in scene.findings.iter().filter(|f| f.rule.as_deref() == Some(rule.id.as_str())) {
-        let color = match f.code.severity() {
-            Severity::Error => pal.removed,
-            Severity::Warning => pal.changed,
-        };
-        ui.label(RichText::new(format!("{}: {}", f.code.name(), f.message)).color(color));
+        let text = RichText::new(format!("{}: {}", f.code.name(), f.message));
+        ui.label(match f.code.severity() {
+            Severity::Error => text.color(pal.removed),
+            Severity::Warning => text.color(pal.changed),
+            Severity::Note => text.weak(),
+        });
     }
     ui.add_space(2.0);
+}
+
+/// The table of a decision: a column per input, an arrow, a column per outcome; a row per case.
+fn cases(ui: &mut egui::Ui, r: usize, table: &crate::decision::Table) {
+    egui::ScrollArea::horizontal().id_salt(("cases-scroll", r)).show(ui, |ui| {
+        egui::Grid::new(("cases", r)).striped(true).show(ui, |ui| {
+            let head = |ui: &mut egui::Ui, text: &str| ui.label(RichText::new(text).monospace().strong());
+            for name in &table.inputs {
+                head(ui, name);
+            }
+            head(ui, "→");
+            for name in &table.outputs {
+                head(ui, name);
+            }
+            ui.end_row();
+            for (inputs, outputs) in &table.rows {
+                for cell in inputs {
+                    ui.label(RichText::new(if cell.is_empty() { "any" } else { cell }).monospace());
+                }
+                ui.label("→");
+                for cell in outputs {
+                    ui.label(RichText::new(cell).monospace());
+                }
+                ui.end_row();
+            }
+        });
+    });
 }

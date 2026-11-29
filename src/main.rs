@@ -4,6 +4,7 @@ mod app;
 mod canvas;
 #[cfg(not(target_arch = "wasm32"))]
 mod cli;
+mod decision;
 mod diff;
 mod editor;
 mod flowchart;

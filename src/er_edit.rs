@@ -8,7 +8,7 @@ use std::ops::Range;
 use crate::mermaid::{Item, Scanned, er_blocks, find_label_colon, scan, split_tags};
 use crate::model::{Attribute, Cardinality, Diagram};
 use crate::roadmap_edit::{Change, apply, indent};
-use crate::rules::Target;
+use crate::rules::{Directive, Kind, Rule, Target, Verdict};
 
 /// The text as lines, its scanned items and its ER blocks.
 struct Doc<'a> {
@@ -344,18 +344,57 @@ fn rename_in_rules(doc: &Doc, text: &str, r: &Renamed) -> Change {
         if !dir.is_rule_line() {
             continue;
         }
-        let mut spans = crate::rules::mention_spans(line);
-        spans.extend(crate::rules::target_spans(line));
-        spans.sort_by_key(|span| std::cmp::Reverse(span.start));
-        let mut out = line.to_owned();
-        for span in spans {
-            if let Some(new) = renamed_ref(&line[span.clone()], &d, r) {
-                out.replace_range(span, &new);
+        // The names of a decision table, in its cases and in its evaluated examples.
+        let table = match dir {
+            Directive::Case { id, .. } | Directive::Example { id, verdict: Verdict::Example, .. } => {
+                d.rules.get(id).filter(|rule| rule.kind == Kind::Decision)
             }
+            _ => None,
+        };
+        let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+        let mut edit = |span: Range<usize>, new: Option<String>| edits.extend(new.map(|n| (span, n)));
+        match table {
+            Some(rule) => {
+                for span in crate::decision::name_spans(line) {
+                    edit(span.clone(), renamed_name(&line[span], &d, rule, r));
+                }
+            }
+            None => {
+                for span in crate::rules::mention_spans(line).into_iter().chain(crate::rules::target_spans(line)) {
+                    edit(span.clone(), renamed_ref(&line[span], &d, r));
+                }
+            }
+        }
+        edits.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
+        let mut out = line.to_owned();
+        for (span, new) in edits {
+            out.replace_range(span, &new);
         }
         c = c.then(Change::replace(s.line, line, out));
     }
     c
+}
+
+/// A name in a case of decision `rule` with the renamed element rewritten: `ENTITY.field`, or a
+/// bare name that stands for the renamed field. A bare name that would become ambiguous is
+/// written with its entity.
+fn renamed_name(tok: &str, d: &Diagram, rule: &Rule, r: &Renamed) -> Option<String> {
+    if tok.contains('.') || tok.starts_with('"') {
+        return renamed_ref(tok, d, r);
+    }
+    let Renamed::Field { entity, old, new } = r else { return None };
+    let e = d.entity_index(entity)?;
+    let a = d.entities[e].attributes.iter().position(|a| a.name == *old)?;
+    if tok != *old || crate::decision::bound(d, rule, tok) != crate::decision::Bound::Field(e, a) {
+        return None;
+    }
+    let has = |id: &str| d.entity_index(id).is_some_and(|o| d.entities[o].attributes.iter().any(|a| a.name == *new));
+    let clash = rule.targets.iter().any(|t| match t {
+        Target::Field(other, field) => other != entity && field == new,
+        Target::Entity(other) => other != entity && has(other),
+        _ => false,
+    });
+    Some(if clash { format!("{}.{new}", id_token(entity)) } else { (*new).to_owned() })
 }
 
 /// Renames entity `old` to `new` on every line that names it: block headers, declarations,
@@ -853,6 +892,35 @@ mod tests {
         assert!(out.ends_with("  %% lifecycle A.state: [*] --> open\n  %% lifecycle A.state: open --> done : when A.status is settled\n"), "{out}");
         assert_eq!(parse(&out).rules.lifecycles[0].field, "state");
         assert_eq!(codes(&out), [] as [&str; 0]);
+    }
+
+    const TABLE: &str = "erDiagram\n  A {\n    int points\n    string tier\n  }\n  B {\n    int level\n  }\n  %% rule tab decision on A.tier, A.points, B: The tier follows from the points.\n  %% rule tab case: points<10 B.level=1 => tier=low\n  %% rule tab case: otherwise => tier=high\n  %% rule tab example: points=5 level=1 => tier=low\n  %% rule oth decision on B.level: Another table, with a name of its own.\n  %% rule oth case: points=1 => level=2\n  %% rule oth case: otherwise => level=3\n";
+
+    #[test]
+    fn renaming_a_field_rewrites_the_names_of_a_decision_table() {
+        assert_eq!(codes(TABLE), ["unknown-name"], "`points` means nothing in the second table");
+        let out = run(TABLE, set_field(TABLE, "A", 0, "points", Some(&field("int", "score", &[], None))));
+        assert!(out.contains("on A.tier, A.score, B:"), "{out}");
+        assert!(out.contains("tab case: score<10 B.level=1 => tier=low\n"), "{out}");
+        assert!(out.contains("tab example: score=5 level=1 => tier=low\n"), "{out}");
+        assert!(out.contains("oth case: points=1 => level=2\n"), "another rule's name stays: {out}");
+        assert_eq!(codes(&out), codes(TABLE));
+        // A bare name and a dotted name of the same field, and an outcome.
+        let out = run(TABLE, set_field(TABLE, "B", 0, "level", Some(&field("int", "rank", &[], None))));
+        assert!(out.contains("tab case: points<10 B.rank=1 => tier=low\n"), "{out}");
+        assert!(out.contains("tab example: points=5 rank=1 => tier=low\n"), "{out}");
+        assert!(out.contains("rule oth decision on B.rank:") && out.contains("oth case: points=1 => rank=2\n"), "{out}");
+        assert_eq!(codes(&out), codes(TABLE));
+    }
+
+    #[test]
+    fn a_rename_that_would_make_a_table_name_ambiguous_writes_the_entity() {
+        let out = run(TABLE, set_field(TABLE, "A", 0, "points", Some(&field("int", "level", &[], None))));
+        assert!(out.contains("tab case: A.level<10 B.level=1 => tier=low\n"), "{out}");
+        assert!(out.contains("tab example: A.level=5 level=1 => tier=low\n"), "{out}");
+        let out = run(TABLE, rename_entity(TABLE, "B", "C"));
+        assert!(out.contains("on A.tier, A.points, C:") && out.contains("tab case: points<10 C.level=1 => tier=low\n"), "{out}");
+        assert!(out.contains("rule oth decision on C.level:"), "{out}");
     }
 
     #[test]

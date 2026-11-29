@@ -56,10 +56,10 @@ impl Kind {
 }
 
 /// The words that start a detail line: `%% rule <id> why: …`.
-const DETAILS: [&str; 4] = ["why", "accepts", "rejects", "example"];
+const DETAILS: [&str; 5] = ["why", "accepts", "rejects", "example", "case"];
 
 /// Words with a meaning in a rule line; none of them can be a rule id.
-const RESERVED: [&str; 4] = ["case", "on", "group", "otherwise"];
+const RESERVED: [&str; 3] = ["on", "group", "otherwise"];
 
 fn kind_names() -> String {
     Kind::ALL.map(Kind::name).join(", ")
@@ -118,6 +118,8 @@ impl Verdict {
 pub struct Example {
     pub verdict: Verdict,
     pub text: String,
+    /// 0-based file line.
+    pub line: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -132,6 +134,8 @@ pub struct Rule {
     pub tags: Vec<String>,
     pub why: Vec<String>,
     pub examples: Vec<Example>,
+    /// The table of a decision: one case per `case` line.
+    pub cases: Vec<crate::decision::Case>,
     /// The 0-based file line of the `%% rule` line.
     pub line: usize,
 }
@@ -179,6 +183,8 @@ impl Lifecycle {
 pub enum Severity {
     Error,
     Warning,
+    /// Worth knowing, nothing to fix.
+    Note,
 }
 
 impl Severity {
@@ -186,6 +192,7 @@ impl Severity {
         match self {
             Self::Error => "error",
             Self::Warning => "warning",
+            Self::Note => "note",
         }
     }
 }
@@ -203,6 +210,18 @@ pub enum Code {
     UnknownGroup,
     UnknownOption,
     ValueConflict,
+    NotADecision,
+    UnknownName,
+    AmbiguousName,
+    OutputsDiffer,
+    NotNumeric,
+    ConflictingCases,
+    ExampleMismatch,
+    OverlappingCases,
+    Gap,
+    DeadCase,
+    DecisionWithoutCases,
+    NotAnalysed,
     StaleMention,
     NoInitialState,
     UnusedOption,
@@ -227,6 +246,18 @@ impl Code {
             Self::UnknownGroup => "unknown-group",
             Self::UnknownOption => "unknown-option",
             Self::ValueConflict => "value-conflict",
+            Self::NotADecision => "not-a-decision",
+            Self::UnknownName => "unknown-name",
+            Self::AmbiguousName => "ambiguous-name",
+            Self::OutputsDiffer => "outputs-differ",
+            Self::NotNumeric => "not-numeric",
+            Self::ConflictingCases => "conflicting-cases",
+            Self::ExampleMismatch => "example-mismatch",
+            Self::OverlappingCases => "overlapping-cases",
+            Self::Gap => "gap",
+            Self::DeadCase => "dead-case",
+            Self::DecisionWithoutCases => "decision-without-cases",
+            Self::NotAnalysed => "not-analysed",
             Self::StaleMention => "stale-mention",
             Self::NoInitialState => "no-initial-state",
             Self::UnusedOption => "unused-option",
@@ -241,7 +272,12 @@ impl Code {
 
     pub fn severity(self) -> Severity {
         match self {
-            Self::StaleMention
+            Self::NotAnalysed => Severity::Note,
+            Self::OverlappingCases
+            | Self::Gap
+            | Self::DeadCase
+            | Self::DecisionWithoutCases
+            | Self::StaleMention
             | Self::NoInitialState
             | Self::UnusedOption
             | Self::UnreachableState
@@ -272,7 +308,7 @@ impl Finding {
         Finding { code, line, rule: None, message: message.into() }
     }
 
-    fn about(mut self, rule: &Rule) -> Self {
+    pub(crate) fn about(mut self, rule: &Rule) -> Self {
         self.rule = Some(rule.id.clone());
         self
     }
@@ -320,6 +356,8 @@ pub enum Directive {
     Why { id: String, text: String },
     /// `rule <id> accepts|rejects|example: <text>`.
     Example { id: String, verdict: Verdict, text: String },
+    /// `rule <id> case: <conditions> => <outcomes>`, or why it cannot be read.
+    Case { id: String, case: Result<crate::decision::Case, String> },
     /// `rule <id> <word>: …` with a word that is almost a detail keyword.
     Unknown { id: String, word: String },
     /// `<word> <id>: …` without `rule`, as in `%% why refund_cap: …`. A slip if `id` is a rule,
@@ -427,7 +465,7 @@ fn rule_line(tail: &str) -> Directive {
     let Some(text) = text else {
         return if known(second) { Bad(format!("a rule line needs `:` before its text; {SHAPE}")) } else { Near(format!("a comment that starts with `rule`; {SHAPE}")) };
     };
-    if let Some(i) = DETAILS.iter().position(|d| *d == second) {
+    if DETAILS.contains(&second) {
         if head.len() > 2 {
             return Bad(format!("nothing goes between `{second}` and `:` (found `{}`)", head[2..].join(" ")));
         }
@@ -435,9 +473,10 @@ fn rule_line(tail: &str) -> Directive {
             return Bad(format!("`{second}` needs text after the `:`"));
         }
         let (id, text) = (id.to_owned(), text.to_owned());
-        return match Verdict::ALL.into_iter().find(|v| v.word() == DETAILS[i]) {
-            Some(verdict) => Directive::Example { id, verdict, text },
-            None => Directive::Why { id, text },
+        return match (second, Verdict::ALL.into_iter().find(|v| v.word() == second)) {
+            ("case", _) => Directive::Case { id, case: crate::decision::parse_case(&text) },
+            (_, Some(verdict)) => Directive::Example { id, verdict, text },
+            _ => Directive::Why { id, text },
         };
     }
     if second == "on" {
@@ -751,7 +790,7 @@ fn closest<'a>(word: &str, candidates: impl IntoIterator<Item = &'a str>) -> Opt
 }
 
 /// `; did you mean `X`?`, or nothing.
-fn hint<'a>(word: &str, candidates: impl IntoIterator<Item = &'a str>) -> String {
+pub(crate) fn hint<'a>(word: &str, candidates: impl IntoIterator<Item = &'a str>) -> String {
     closest(word, candidates).map(|c| format!("; did you mean `{c}`?")).unwrap_or_default()
 }
 
@@ -827,6 +866,7 @@ pub(crate) fn fold(lines: Vec<(usize, Directive)>, d: &Diagram) -> Rules {
         let (id, word) = match &dir {
             Directive::Why { id, .. } => (id, "why"),
             Directive::Example { id, verdict, .. } => (id, verdict.word()),
+            Directive::Case { id, .. } => (id, "case"),
             Directive::Unknown { id, word } => (id, word.as_str()),
             Directive::Loose { word, id } => {
                 if rules.iter().any(|r| r.id == *id) {
@@ -889,9 +929,13 @@ pub(crate) fn fold(lines: Vec<(usize, Directive)>, d: &Diagram) -> Rules {
         if let Directive::Unknown { word, .. } = &dir {
             found(UnknownKind, line, about, format!("`{word}` is not a detail keyword: use one of {}{}", DETAILS.join(", "), hint(word, DETAILS)));
         }
+        if let Directive::Case { case: Err(why), .. } = &dir {
+            found(Malformed, line, about, why.clone());
+        }
         match dir {
             Directive::Why { text, .. } => rules[r].why.push(text),
-            Directive::Example { verdict, text, .. } => rules[r].examples.push(Example { verdict, text }),
+            Directive::Example { verdict, text, .. } => rules[r].examples.push(Example { verdict, text, line }),
+            Directive::Case { case: Ok(case), .. } => rules[r].cases.push(crate::decision::Case { line, ..case }),
             _ => {}
         }
     }
@@ -902,13 +946,15 @@ pub(crate) fn fold(lines: Vec<(usize, Directive)>, d: &Diagram) -> Rules {
 }
 
 /// The values field `a` of entity `e` can take, when the model says so: its closed option list,
-/// or else the states of its lifecycle.
+/// or else the states of its lifecycle, or `true` and `false` for a boolean.
 pub(crate) fn domain(d: &Diagram, e: usize, a: usize) -> Option<Vec<String>> {
     let (entity, attr) = (&d.entities[e], &d.entities[e].attributes[a]);
-    options(attr).or_else(|| {
+    let lifecycle = || {
         let lc = d.rules.lifecycles.iter().find(|l| l.entity == entity.id && l.field == attr.name)?;
         Some(lc.states().into_iter().map(str::to_owned).collect())
-    })
+    };
+    let boolean = || matches!(attr.ty.to_lowercase().as_str(), "bool" | "boolean").then(|| vec!["true".to_owned(), "false".to_owned()]);
+    options(attr).or_else(lifecycle).or_else(boolean)
 }
 
 /// Every finding about the rules of `d`: what could not be read, and what does not fit the model.
@@ -961,16 +1007,34 @@ pub fn check(d: &Diagram) -> Vec<Finding> {
             }
         }
     }
-    // A field has one source of truth: one derivation or decision filed on it.
-    let determines = |r: &Rule| match (r.kind, r.targets.first()) {
-        (Kind::Derivation | Kind::Decision, Some(t @ Target::Field(..))) => Some(t.clone()),
-        _ => None,
-    };
-    for (i, r) in rules.iter().enumerate() {
-        let Some(Target::Field(e, f)) = determines(r) else { continue };
-        if let Some(first) = rules[..i].iter().find(|o| determines(o) == determines(r)) {
-            found(ValueConflict, r, format!("`{e}.{f}` is already determined by rule `{}` on line {}: a value has one derivation or decision", first.id, first.line + 1));
+    // A field has one source of truth: the derivation filed on it, or the decision whose table
+    // sets it (a decision without a table: the one filed on it).
+    let determines = |r: &Rule| -> Vec<(usize, usize)> {
+        let field = |e: &str, f: &str| Some((d.entity_index(e)?, d.entities[d.entity_index(e)?].attributes.iter().position(|a| a.name == f)?));
+        let filed = || match r.targets.first() {
+            Some(Target::Field(e, f)) => field(e, f).into_iter().collect(),
+            _ => Vec::new(),
+        };
+        match (r.kind, r.cases.first()) {
+            (Kind::Derivation, _) | (Kind::Decision, None) => filed(),
+            (Kind::Decision, Some(case)) => {
+                let bound = case.outs.iter().map(|(name, _)| crate::decision::bound(d, r, name));
+                bound.filter_map(|b| if let crate::decision::Bound::Field(e, a) = b { Some((e, a)) } else { None }).collect()
+            }
+            _ => Vec::new(),
         }
+    };
+    let determined: Vec<Vec<(usize, usize)>> = rules.iter().map(determines).collect();
+    for (i, r) in rules.iter().enumerate() {
+        for &(e, a) in &determined[i] {
+            if let Some(first) = (0..i).find(|&o| determined[o].contains(&(e, a))) {
+                let (name, first) = (format!("{}.{}", d.entities[e].id, d.entities[e].attributes[a].name), &rules[first]);
+                found(ValueConflict, r, format!("`{name}` is already determined by rule `{}` on line {}: a value has one derivation or decision", first.id, first.line + 1));
+            }
+        }
+    }
+    for r in rules {
+        crate::decision::check(d, r, &mut out);
     }
     for lc in &d.rules.lifecycles {
         let name = format!("{}.{}", lc.entity, lc.field);
@@ -1082,6 +1146,14 @@ pub fn index(d: &Diagram) -> Index {
             let Some(e) = d.entity_index(&m.entity) else { continue };
             ways.push((e, Via::Mention));
             fields.extend(m.field.as_deref().map(|f| (e, f)));
+        }
+        // The fields the cases of a decision read and set.
+        let names = rule.cases.iter().flat_map(|c| c.conds.iter().map(|k| &k.name).chain(c.outs.iter().map(|(n, _)| n)));
+        for name in names {
+            if let crate::decision::Bound::Field(e, a) = crate::decision::bound(d, rule, name) {
+                ways.push((e, Via::Mention));
+                fields.push((e, d.entities[e].attributes[a].name.as_str()));
+            }
         }
         ways.sort_unstable();
         ways.dedup_by_key(|(e, _)| *e);
@@ -1326,8 +1398,8 @@ mod tests {
             "rule ddd invariant on PAYMENT.amount: Four.",
         ]);
         let found = check(&d);
-        assert_eq!(found.iter().map(|f| (f.code.name(), f.line - FIRST)).collect::<Vec<_>>(), [("value-conflict", 1)]);
-        assert!(found[0].message.contains("rule `aaa`"), "{}", found[0].message);
+        assert_eq!(found.iter().map(|f| (f.code.name(), f.line - FIRST)).collect::<Vec<_>>(), [("value-conflict", 1), ("decision-without-cases", 1)]);
+        assert!(found[0].message.contains("rule `aaa`") && found[0].message.contains("`PAYMENT.amount`"), "{}", found[0].message);
     }
 
     #[test]

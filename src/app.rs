@@ -5052,6 +5052,18 @@ mod screenshots {
     }
 
     #[test]
+    fn a_decision_shows_its_table() {
+        let t = "erDiagram\n    A {\n        int points\n        string tier\n    }\n    %% rule tier_of decision on A.tier, A.points: The tier follows from the points.\n    %% rule tier_of case: points<10 => tier=low\n    %% rule tier_of case: otherwise => tier=high\n";
+        let mut h = headless(Some(Source::View(text("m.mmd", t))));
+        h.run_steps(2);
+        let a = idx(&h, "A");
+        assert!(h.state().scene.as_ref().unwrap().findings.is_empty());
+        h.state_mut().selected = Some(NodeRef::Entity(a));
+        h.run_steps(2);
+        assert_eq!((shown(&h, "<10"), shown(&h, "low"), shown(&h, "otherwise"), shown(&h, "high")), (1, 1, 1, 1));
+    }
+
+    #[test]
     fn rule_issues_show_in_the_status_line() {
         let broken = RULES.replace("on A.name", "on A.nam");
         let mut h = headless(Some(Source::View(text("m.mmd", &broken))));
