@@ -6,8 +6,9 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 
 use crate::mermaid::{Item, Scanned, er_blocks, find_label_colon, scan, split_tags};
-use crate::model::{Attribute, Cardinality};
+use crate::model::{Attribute, Cardinality, Diagram};
 use crate::roadmap_edit::{Change, apply, indent};
+use crate::rules::Target;
 
 /// The text as lines, its scanned items and its ER blocks.
 struct Doc<'a> {
@@ -306,8 +307,60 @@ fn describe_line(ind: &str, id: &str, text: &str) -> String {
     }
 }
 
+/// A rename that the rule lines have to follow.
+enum Renamed<'a> {
+    Entity { old: &'a str, new: &'a str },
+    Field { entity: &'a str, old: &'a str, new: &'a str },
+}
+
+/// A reference in a rule line (a target, or what a mention says between its backticks) with the
+/// renamed element rewritten. `None` when it does not name that element.
+fn renamed_ref(tok: &str, d: &Diagram, r: &Renamed) -> Option<String> {
+    let (path, value) = match tok.split_once('=') {
+        Some((path, value)) => (path, format!("={value}")),
+        None => (tok, String::new()),
+    };
+    match (crate::rules::entity_or_field(path, d), r) {
+        (Target::Entity(e), Renamed::Entity { old, new }) if e == *old => Some(format!("{}{value}", id_token(new))),
+        (Target::Field(e, f), Renamed::Entity { old, new }) if e == *old => Some(format!("{}.{f}{value}", id_token(new))),
+        (Target::Field(e, f), Renamed::Field { entity, old, new }) if e == *entity && f == *old => {
+            // Everything before the field stays as written: the entity may be quoted.
+            Some(format!("{}{new}{value}", &path[..path.len() - old.len()]))
+        }
+        _ => None,
+    }
+}
+
+/// The rule lines with every target and mention of the renamed element rewritten. Statements are
+/// otherwise left alone: only what stands in an `on` list or between backticks is a reference.
+fn rename_in_rules(doc: &Doc, text: &str, r: &Renamed) -> Change {
+    if !doc.items.iter().any(|s| matches!(s.item, Item::Rule(_))) {
+        return Change::default();
+    }
+    let d = crate::mermaid::parse(text);
+    let mut c = Change::default();
+    for s in &doc.items {
+        let (Item::Rule(dir), Some(&line)) = (&s.item, doc.lines.get(s.line)) else { continue };
+        if !dir.is_rule_line() {
+            continue;
+        }
+        let mut spans = crate::rules::mention_spans(line);
+        spans.extend(crate::rules::target_spans(line));
+        spans.sort_by_key(|span| std::cmp::Reverse(span.start));
+        let mut out = line.to_owned();
+        for span in spans {
+            if let Some(new) = renamed_ref(&line[span.clone()], &d, r) {
+                out.replace_range(span, &new);
+            }
+        }
+        c = c.then(Change::replace(s.line, line, out));
+    }
+    c
+}
+
 /// Renames entity `old` to `new` on every line that names it: block headers, declarations,
-/// relationship ends (aliases kept), describe and group lines.
+/// relationship ends (aliases kept), describe and group lines, and the targets and mentions of
+/// rule lines.
 pub fn rename_entity(text: &str, old: &str, new: &str) -> Result<Change, String> {
     check_id(new)?;
     let all = named(text);
@@ -341,7 +394,7 @@ pub fn rename_entity(text: &str, old: &str, new: &str) -> Result<Change, String>
         };
         c = c.then(Change::replace(s.line, line, rewritten));
     }
-    Ok(c)
+    Ok(c.then(rename_in_rules(&doc, text, &Renamed::Entity { old, new })))
 }
 
 /// Deletes entity `id`: its blocks, declarations, relationships, describe lines and group
@@ -566,7 +619,11 @@ pub fn set_field(text: &str, entity: &str, index: usize, expected: &str, attr: O
     Ok(match attr {
         Some(a) => {
             check_field(a)?;
-            Change::replace(f.line, old, format!("{}{}", indent(old), field_text(a)))
+            let field = Change::replace(f.line, old, format!("{}{}", indent(old), field_text(a)));
+            // A new name: the rule lines that name the field follow. Deleting a field leaves
+            // them as they are, for the checker to report.
+            let renamed = Renamed::Field { entity, old: expected, new: a.name.trim() };
+            if a.name.trim() == expected { field } else { field.then(rename_in_rules(&doc, text, &renamed)) }
         }
         None => Change::delete(f.line, old),
     })
@@ -734,6 +791,64 @@ mod tests {
         assert_eq!(d.groups[0].members, ["Z", "B"]);
         assert!(rename_entity(t, "A", "B").is_err(), "taken");
         assert!(rename_entity(t, "Q", "R").is_err(), "unknown");
+    }
+
+    const RULED: &str = "erDiagram\n  A ||--o{ B : x\n  A {\n    int id\n    text name\n  }\n  %% rule aaa invariant on A.name, B: Every `A` has an `A.name`; see `B` and `AB`.\n  %% rule aaa why: `A.name=x` is shown; A is not rewritten in prose.\n  %% rule bbb access on #A: About the tag A.\n";
+
+    fn codes(text: &str) -> Vec<&'static str> {
+        crate::rules::check(&parse(text)).iter().map(|f| f.code.name()).collect()
+    }
+
+    #[test]
+    fn renaming_an_entity_rewrites_rule_targets_and_mentions_and_nothing_else() {
+        let c = rename_entity(RULED, "A", "Z").unwrap();
+        let out = apply(RULED, &c).unwrap();
+        assert_eq!(out, "erDiagram\n  Z ||--o{ B : x\n  Z {\n    int id\n    text name\n  }\n  %% rule aaa invariant on Z.name, B: Every `Z` has an `Z.name`; see `B` and `AB`.\n  %% rule aaa why: `Z.name=x` is shown; A is not rewritten in prose.\n  %% rule bbb access on #A: About the tag A.\n");
+        assert_eq!(codes(&out), codes(RULED), "only the unknown tag, before and after");
+        assert_eq!(apply(&out, &crate::roadmap_edit::invert(&c)).unwrap(), RULED, "one change, undone as one");
+        let b = run(RULED, rename_entity(RULED, "B", "C"));
+        assert!(b.contains("on A.name, C: Every `A` has an `A.name`; see `C` and `AB`."), "{b}");
+    }
+
+    #[test]
+    fn renaming_a_field_rewrites_its_targets_and_mentions() {
+        let out = run(RULED, set_field(RULED, "A", 1, "name", Some(&field("text", "title", &[], None))));
+        assert!(out.contains("    text title\n"), "{out}");
+        assert!(out.contains("on A.title, B: Every `A` has an `A.title`; see `B` and `AB`."), "{out}");
+        assert!(out.contains("why: `A.title=x` is shown; A is not rewritten"), "{out}");
+        assert_eq!(codes(&out), codes(RULED));
+        // Another type for the same field touches the field line only.
+        let retyped = run(RULED, set_field(RULED, "A", 1, "name", Some(&field("string", "name", &[], None))));
+        assert_eq!(retyped, RULED.replace("text name", "string name"));
+    }
+
+    #[test]
+    fn quoted_and_dotted_entities_are_renamed_as_a_whole() {
+        let t = "erDiagram\n  \"Gift Card\" {\n    int balance\n  }\n  public.users {\n    int id\n  }\n  %% rule aaa invariant on \"Gift Card\".balance, public.users.id: See `\"Gift Card\".balance` and `Gift Card`.\n";
+        assert_eq!(codes(t), [] as [&str; 0]);
+        let out = run(t, rename_entity(t, "Gift Card", "GIFT_CARD"));
+        assert!(out.contains("on GIFT_CARD.balance, public.users.id: See `GIFT_CARD.balance` and `GIFT_CARD`."), "{out}");
+        let out = run(t, rename_entity(t, "public.users", "USERS"));
+        assert!(out.contains("on \"Gift Card\".balance, USERS.id: See"), "{out}");
+        let out = run(t, set_field(t, "Gift Card", 0, "balance", Some(&field("int", "cents", &[], None))));
+        assert!(out.contains("on \"Gift Card\".cents, public.users.id: See `\"Gift Card\".cents` and `Gift Card`."), "{out}");
+    }
+
+    #[test]
+    fn removing_an_entity_or_a_field_keeps_the_rules_that_name_it() {
+        let out = run(RULED, remove_entity(RULED, "A"));
+        assert!(out.contains("  %% rule aaa invariant on A.name, B:") && out.contains("  %% rule aaa why:"), "{out}");
+        assert_eq!(codes(&out), ["unknown-entity", "unknown-tag"]);
+        let out = run(RULED, set_field(RULED, "A", 1, "name", None));
+        assert!(out.contains("on A.name, B:"), "{out}");
+        assert_eq!(codes(&out), ["unknown-field", "stale-mention", "unknown-tag"]);
+    }
+
+    #[test]
+    fn a_rule_line_inside_a_removed_block_is_kept() {
+        let t = "erDiagram\n  A {\n    %% rule aaa invariant on B: About B.\n    int x\n  }\n  B\n";
+        let out = run(t, remove_entity(t, "A"));
+        assert_eq!(out, "erDiagram\n    %% rule aaa invariant on B: About B.\n  B\n");
     }
 
     #[test]

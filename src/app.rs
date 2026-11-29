@@ -5060,4 +5060,52 @@ mod screenshots {
         assert_eq!((f.code.name(), f.line, f.rule.as_deref()), ("unknown-field", 7, Some("name_set")));
         assert!(f.message.contains("did you mean `name`"), "{}", f.message);
     }
+
+    #[test]
+    fn er_rename_carries_rule_lines_and_undoes_in_one_step() {
+        let (_d, p, mut h) = er_file(RULES);
+        let ctx = h.ctx.clone();
+        let rename = |h: &mut Harness<'static, ErApp>| {
+            let a = idx(h, "A");
+            h.state_mut().apply(&ctx, Action::RenameEntity(a), 0.0);
+            h.state_mut().er.rename.as_mut().expect("rename window").1 = "Z".into();
+            h.state_mut().er_commit_rename(&ctx);
+        };
+        rename(&mut h);
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("%% rule name_set invariant on Z.name: #draft Every `Z` has a name."), "{text}");
+        assert!(h.state().scene.as_ref().unwrap().findings.is_empty());
+        h.state_mut().apply(&ctx, Action::Undo, 0.0);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), RULES);
+        // A rule line changed in another editor after the rename: the undo is refused as a whole.
+        rename(&mut h);
+        let edited = std::fs::read_to_string(&p).unwrap().replace("has a name.", "has a real name.");
+        std::fs::write(&p, &edited).unwrap();
+        h.state_mut().apply(&ctx, Action::Undo, 0.0);
+        assert!(h.state().status.contains("changed"), "{}", h.state().status);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), edited);
+    }
+
+    #[test]
+    fn deleting_what_rules_name_says_so_and_reports_them() {
+        let (_d, p, mut h) = er_file(RULES);
+        let ctx = h.ctx.clone();
+        let found = |h: &Harness<'static, ErApp>| -> Vec<&'static str> {
+            h.state().scene.as_ref().unwrap().findings.iter().map(|f| f.code.name()).collect()
+        };
+        let a = idx(&h, "A");
+        h.state_mut().apply(&ctx, Action::DeleteField(a, 1), 0.0);
+        assert!(h.state().status.ends_with("removed field name · 1 rule still names it"), "{}", h.state().status);
+        assert_eq!(found(&h), ["unknown-field"]);
+        assert!(std::fs::read_to_string(&p).unwrap().contains("%% rule name_set invariant on A.name:"));
+        h.state_mut().apply(&ctx, Action::Undo, 0.0);
+        assert!(found(&h).is_empty());
+        let a = idx(&h, "A");
+        h.state_mut().apply(&ctx, Action::DeleteEntity(a), 0.0);
+        h.run_steps(2);
+        assert_eq!(shown(&h, "1 rule names it. Rules stay in the file and are reported as issues until they are changed there."), 1);
+        h.state_mut().er_commit_delete(&ctx);
+        assert_eq!(found(&h), ["unknown-entity", "unknown-tag"]);
+        assert!(std::fs::read_to_string(&p).unwrap().contains("%% rule name_set invariant on A.name:"));
+    }
 }

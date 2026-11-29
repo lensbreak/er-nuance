@@ -444,7 +444,7 @@ fn has_field(d: &Diagram, entity: &str, field: &str) -> bool {
 /// `ENTITY` or `ENTITY.field`, with the entity quoted or not. An id may contain dots: a token
 /// that names an entity as a whole is that entity; otherwise every split is tried and the one
 /// that gives an existing entity and field wins.
-fn entity_or_field(tok: &str, d: &Diagram) -> Target {
+pub(crate) fn entity_or_field(tok: &str, d: &Diagram) -> Target {
     let field = |e: &str, f: &str| Target::Field(e.to_owned(), f.to_owned());
     if let Some(rest) = tok.strip_prefix('"')
         && let Some(end) = rest.find('"')
@@ -527,6 +527,60 @@ pub(crate) fn mentions(text: &str, d: &Diagram) -> Vec<Mention> {
             }
         })
         .collect()
+}
+
+/// The byte ranges of the head (between `rule` and the `:`) and of the text (after the `:`) of a
+/// file line that is a rule line.
+fn parts(line: &str) -> Option<(Range<usize>, Range<usize>)> {
+    let tail = line.trim_start().strip_prefix("%%")?.trim_start().strip_prefix("rule")?;
+    let base = line.len() - tail.len();
+    let colon = find_outside_quotes(tail, ':').filter(|_| tail.starts_with(char::is_whitespace))?;
+    Some((base..base + colon, base + colon + 1..line.len()))
+}
+
+/// The byte ranges of the targets of a rule line (`… on a, b: …`), each as written. For editing:
+/// what is outside the ranges stays as it is.
+pub(crate) fn target_spans(line: &str) -> Vec<Range<usize>> {
+    let Some((head, _)) = parts(line) else { return Vec::new() };
+    let text = &line[head.clone()];
+    // The list starts after the word `on`.
+    let (mut quoted, mut word, mut list) = (false, 0, None);
+    for (i, c) in text.char_indices().chain([(text.len(), ' ')]) {
+        match c {
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => {
+                if &text[word..i] == "on" {
+                    list = Some(i);
+                    break;
+                }
+                word = i + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    let Some(list) = list.filter(|&l| l <= text.len()) else { return Vec::new() };
+    let (mut spans, mut start, mut quoted) = (Vec::new(), list, false);
+    for (i, c) in text[list..].char_indices().map(|(i, c)| (i + list, c)).chain([(text.len(), ',')]) {
+        match c {
+            '"' => quoted = !quoted,
+            ',' if !quoted => {
+                let part = &text[start..i];
+                let from = head.start + start + (part.len() - part.trim_start().len());
+                if !part.trim().is_empty() {
+                    spans.push(from..from + part.trim().len());
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    spans
+}
+
+/// The byte ranges of the backticked parts of the text of a rule line, without the backticks.
+pub(crate) fn mention_spans(line: &str) -> Vec<Range<usize>> {
+    let Some((_, text)) = parts(line) else { return Vec::new() };
+    code_spans(&line[text.clone()]).into_iter().map(|s| text.start + s.start..text.start + s.end).collect()
 }
 
 /// The ids of the rules `text` refers to as `rule:<id>`.
@@ -793,6 +847,13 @@ pub struct Index {
     pub of_field: Vec<Vec<Vec<usize>>>,
     /// Per rule: the entities it reaches, ascending.
     pub reach: Vec<Vec<usize>>,
+}
+
+impl Index {
+    /// How many rules name entity `e` or one of its fields, as a target or in their statement.
+    pub fn naming(&self, e: usize) -> usize {
+        self.of_entity[e].iter().filter(|(_, via)| matches!(via, Via::Anchor | Via::Target | Via::Mention)).count()
+    }
 }
 
 pub fn index(d: &Diagram) -> Index {
