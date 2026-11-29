@@ -76,6 +76,59 @@ pub(super) fn model_rules(ui: &mut egui::Ui, scene: &Scene, actions: &mut Vec<Ac
     }
 }
 
+/// The left panel's part for rules: what is wrong with them, then every rule. A click on a rule
+/// selects it (the canvas outlines what it reaches), a double-click opens only its groups.
+pub(super) fn rules_panel(ui: &mut egui::Ui, scene: &Scene, selected: Option<usize>, actions: &mut Vec<Action>) {
+    let pal = Palette::new(ui.visuals().dark_mode);
+    let rules = &scene.diagram.rules.rules;
+    if !scene.findings.is_empty() {
+        ui.label(RichText::new(format!("Issues ({})  —  N / Shift+N", scene.findings.len())).strong());
+        for f in &scene.findings {
+            let about = f.rule.as_deref().map(|id| format!(" · {id}")).unwrap_or_default();
+            let text = RichText::new(format!("{}: {}{about}", f.line + 1, f.code.name()));
+            let text = match f.code.severity() {
+                Severity::Error => text.color(pal.removed),
+                Severity::Warning => text.color(pal.changed),
+                Severity::Note => text.weak(),
+            };
+            if ui.selectable_label(false, text).on_hover_text(&f.message).clicked() {
+                let rule = f.rule.as_ref().and_then(|id| rules.iter().position(|r| r.id == *id));
+                match crate::rules::entity_of(&scene.diagram, &scene.rules, f) {
+                    Some(e) => actions.push(Action::Reveal(e)),
+                    None => actions.extend(rule.map(|r| Action::SelectRule(Some(r)))),
+                }
+            }
+        }
+        ui.add_space(4.0);
+    }
+    ui.label(RichText::new(format!("Rules ({})", rules.len())).strong());
+    for (r, rule) in rules.iter().enumerate() {
+        let on = selected == Some(r);
+        let text = format!("{}  {}", rule.id, rule.kind.name());
+        let resp = ui.selectable_label(on, text).on_hover_text(format!("{}\n\nclick: outline what it reaches · double-click: open only its groups", rule.text));
+        if resp.double_clicked() {
+            actions.push(Action::FocusRule(r));
+        } else if resp.clicked() {
+            actions.push(Action::SelectRule((!on).then_some(r)));
+        }
+    }
+}
+
+/// The selected rule, and the entities it reaches.
+pub(super) fn selected_rule(ui: &mut egui::Ui, scene: &Scene, r: usize, actions: &mut Vec<Action>) {
+    ui.separator();
+    ui.label(RichText::new("Selected rule").strong());
+    rule_card(ui, scene, r, actions);
+    let reach = &scene.rules.reach[r];
+    ui.separator();
+    ui.label(RichText::new(format!("Reaches ({})", reach.len())).strong());
+    for &e in reach {
+        if ui.link(scene.diagram.entities[e].display_name()).clicked() {
+            actions.push(Action::Reveal(e));
+        }
+    }
+}
+
 /// The entity a target leads to, if it names one.
 fn target_entity(d: &Diagram, t: &Target) -> Option<usize> {
     match t {

@@ -119,6 +119,10 @@ pub(crate) enum Action {
     FocusTag(usize),
     /// Diff mode: select the next / previous change.
     NextChange(bool),
+    /// Select a business rule (or none): the canvas outlines what it reaches.
+    SelectRule(Option<usize>),
+    /// Expand exactly the groups holding what this rule reaches; select it.
+    FocusRule(usize),
     /// Compare the current file's working tree with HEAD.
     CompareHead,
     /// List the commits that touched the current file to compare with.
@@ -250,6 +254,8 @@ pub struct ErApp {
     er: er::ErEdit,
     /// Asking whether to remove this milestone and move its tickets to undecided.
     confirm_remove: Option<usize>,
+    /// The selected business rule, by index into the diagram's rules.
+    rule: Option<usize>,
     /// Set when a browser download of *Save as…* finished.
     saved: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -301,6 +307,7 @@ impl ErApp {
             title: String::new(),
             milestone_editor: None,
             confirm_remove: None,
+            rule: None,
             selected_edge: None,
             label_editor: None,
             er: er::ErEdit::default(),
@@ -371,6 +378,7 @@ impl ErApp {
         self.er = er::ErEdit { shared: std::mem::take(&mut self.er.shared), ..Default::default() };
         self.milestone_editor = None;
         self.confirm_remove = None;
+        self.rule = None;
         self.title = title;
         self.show_title(ctx);
     }
@@ -840,7 +848,11 @@ impl ErApp {
             (Some((old, new)), Some(s)) if *old == s => Some(new.clone()),
             (_, s) => s,
         };
+        let rule = self.rule.and_then(|r| Some(scene.diagram.rules.rules.get(r)?.id.clone()));
         self.set_scene(ctx, diagram, marks, mode, Some(&saved));
+        // The selected rule is found again by its id.
+        let rules = &self.scene.as_ref().expect("just set").diagram.rules.rules;
+        self.rule = rule.and_then(|id| rules.iter().position(|r| r.id == id));
         // Relationship indices may have changed.
         self.selected_edge = None;
         let (names, edge_index) = {
@@ -1218,6 +1230,9 @@ impl ErApp {
             }
             Action::Dive(n @ NodeRef::Entity(_)) => self.apply(ctx, Action::Toggle(n), now),
             Action::Up => {
+                if self.selected.is_none() {
+                    self.rule = None;
+                }
                 self.selected = match self.selected {
                     Some(NodeRef::Entity(e)) => scene.group_of(e).map(NodeRef::Group),
                     _ => None,
@@ -1337,6 +1352,21 @@ impl ErApp {
                     .collect();
                 scene.set_groups_expanded(&open);
                 self.tag_highlight.insert(tag);
+                self.mark_dirty(now);
+                self.fit(true);
+            }
+            Action::SelectRule(r) => {
+                self.rule = r.filter(|&r| r < scene.rules.reach.len());
+                if self.rule.is_some() {
+                    self.selected = None;
+                }
+            }
+            Action::FocusRule(r) => {
+                let Some(reach) = scene.rules.reach.get(r) else { return };
+                let open: Vec<bool> = scene.grouping.groups.iter().map(|g| g.members.iter().any(|e| reach.contains(e))).collect();
+                scene.set_groups_expanded(&open);
+                self.rule = Some(r);
+                self.selected = None;
                 self.mark_dirty(now);
                 self.fit(true);
             }
@@ -1647,6 +1677,20 @@ impl ErApp {
                     None,
                     Action::Mode(m),
                 ));
+            }
+            if scene.diff.is_none() && !scene.findings.is_empty() {
+                v.push(Item::command("Next issue", sc(none, Key::N), Action::NextChange(true)));
+                v.push(Item::command("Previous issue", sc(Modifiers::SHIFT, Key::N), Action::NextChange(false)));
+            }
+            if self.rule.is_some() {
+                v.push(Item::command("Clear rule highlight", None, Action::SelectRule(None)));
+            }
+            for (r, rule) in scene.diagram.rules.rules.iter().enumerate() {
+                v.push(Item {
+                    detail: Some(format!("{} rule", rule.kind.name())),
+                    needs_query: true,
+                    ..Item::command(format!("{}: {}", rule.id, rule.text), None, Action::SelectRule(Some(r)))
+                });
             }
         }
         for (t, tag) in scene.diagram.tags.iter().enumerate() {
@@ -2071,10 +2115,13 @@ impl ErApp {
             .iter()
             .filter_map(|t| scene.diagram.tag_index(t))
             .collect();
+        let reached = self.rule.and_then(|r| scene.rules.reach.get(r));
+        let rule = reached.map(|es| es.iter().map(|&e| scene.visible_node(e)).collect()).unwrap_or_default();
         let hl = Highlight {
             selected: self.selected,
             neighbours,
             search,
+            rule,
             hovered_edge,
             tags,
             milestone: self.milestone,
@@ -2294,7 +2341,7 @@ impl ErApp {
         let resp = ui.add(
             egui::TextEdit::singleline(&mut self.search)
                 .id(egui::Id::new(SEARCH_ID))
-                .hint_text("Search entities / fields  ( / )")
+                .hint_text("Search entities / fields / rules  ( / )")
                 .desired_width(f32::INFINITY),
         );
         if self.focus_search {
@@ -2355,11 +2402,37 @@ impl ErApp {
             ui.add_space(4.0);
         }
 
+        // ER diagrams with rules: the issues and the rules get their own part on top, too.
+        let ruled = !(scene.diagram.rules.rules.is_empty() && scene.findings.is_empty());
+        if ruled && scene.diff.is_none() && !scene.is_roadmap() {
+            let rows = scene.diagram.rules.rules.len() + scene.findings.len() + 3;
+            let row_h = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+            let avail = ui.available_height();
+            egui::Panel::top("rules-panel")
+                .resizable(true)
+                .frame(egui::Frame::NONE)
+                .default_size((rows as f32 * row_h + 12.0).min(avail * 0.35))
+                .size_range(row_h * 3.0..=(avail * 0.85).max(row_h * 3.0))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("rules").auto_shrink(false).show(ui, |ui| {
+                        rule_view::rules_panel(ui, scene, self.rule, actions);
+                    });
+                });
+            ui.add_space(4.0);
+        }
+
         egui::ScrollArea::vertical()
             .id_salt("tree")
             .auto_shrink(false)
             .show(ui, |ui| {
                 if !query.is_empty() {
+                    for (r, rule) in scene.diagram.rules.rules.iter().enumerate() {
+                        if scene.rules.matches(r, &query)
+                            && ui.selectable_label(self.rule == Some(r), format!("rule  {}", rule.id)).on_hover_text(&rule.text).clicked()
+                        {
+                            actions.push(Action::SelectRule(Some(r)));
+                        }
+                    }
                     let hits: Vec<usize> = (0..scene.ents.len())
                         .filter(|&e| matches(scene, e, &query))
                         .collect();
@@ -2461,9 +2534,10 @@ impl ErApp {
                     .weak(),
             );
             if let Some(scene) = &self.scene {
-                egui::ScrollArea::vertical()
-                    .auto_shrink(false)
-                    .show(ui, |ui| rule_view::model_rules(ui, scene, actions));
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.rule {
+                    Some(r) if r < scene.rules.reach.len() => rule_view::selected_rule(ui, scene, r, actions),
+                    _ => rule_view::model_rules(ui, scene, actions),
+                });
             }
             return;
         };
@@ -3073,7 +3147,16 @@ fn change_targets(scene: &Scene) -> Vec<usize> {
         return v;
     }
     let Some(d) = &scene.diff else {
-        return Vec::new();
+        // A plain ER diagram: the entities its rule issues are about.
+        let mut v: Vec<usize> = Vec::new();
+        for f in &scene.findings {
+            if let Some(e) = crate::rules::entity_of(&scene.diagram, &scene.rules, f)
+                && !v.contains(&e)
+            {
+                v.push(e);
+            }
+        }
+        return v;
     };
     let mut v: Vec<usize> = (0..d.entities.len())
         .filter(|&e| d.entities[e].status.differs())
@@ -3108,6 +3191,7 @@ fn matches(scene: &Scene, e: usize, query: &str) -> bool {
             .tags
             .iter()
             .any(|t| format!("#{}", t.to_lowercase()).contains(query))
+        || scene.rules.of_entity[e].iter().any(|(r, _)| scene.rules.matches(*r, query))
 }
 
 /// Diff mode: every change, entities first; clicking one reveals it.
@@ -5073,6 +5157,108 @@ mod screenshots {
         let f = &app.scene.as_ref().unwrap().findings[0];
         assert_eq!((f.code.name(), f.line, f.rule.as_deref()), ("unknown-field", 7, Some("name_set")));
         assert!(f.message.contains("did you mean `name`"), "{}", f.message);
+    }
+
+    #[test]
+    fn n_steps_through_rule_issues_in_a_plain_er_diagram() {
+        let t = format!("{}    %% rule bee_rule invariant on B.zzz: Something about B.\n", RULES.replace("on A.name", "on A.nam"));
+        let mut h = headless(Some(Source::View(text("m.mmd", &t))));
+        h.run_steps(2);
+        let (a, b) = (idx(&h, "A"), idx(&h, "B"));
+        let ctx = h.ctx.clone();
+        for (forward, entity) in [(true, a), (true, b), (true, a), (false, b)] {
+            h.state_mut().apply(&ctx, Action::NextChange(forward), 0.0);
+            assert_eq!(h.state().selected, Some(NodeRef::Entity(entity)));
+        }
+        h.run_steps(2);
+        assert_eq!((shown(&h, "Issues (2)  —  N / Shift+N"), shown(&h, "Rules (4)")), (1, 1));
+        let titles: Vec<String> = h.state().palette_items().into_iter().map(|i| i.title).collect();
+        assert!(titles.iter().any(|t| t == "Next issue") && !titles.iter().any(|t| t == "Clear rule highlight"));
+    }
+
+    #[test]
+    fn selecting_a_rule_shows_what_it_reaches_and_survives_a_reload() {
+        let (_d, p, mut h) = er_file(RULES);
+        let ctx = h.ctx.clone();
+        let rule = |h: &Harness<'static, ErApp>, id: &str| {
+            h.state().scene.as_ref().unwrap().diagram.rules.rules.iter().position(|r| r.id == id).unwrap()
+        };
+        let (core, b) = (rule(&h, "core_kept"), idx(&h, "B"));
+        h.state_mut().selected = Some(NodeRef::Entity(b));
+        h.state_mut().apply(&ctx, Action::SelectRule(Some(core)), 0.0);
+        assert_eq!((h.state().rule, h.state().selected), (Some(core), None));
+        h.run_steps(2);
+        assert_eq!((shown(&h, "Selected rule"), shown(&h, "Reaches (1)")), (1, 1));
+        assert!(h.state().palette_items().iter().any(|i| i.title == "Clear rule highlight"));
+        // The file gains a rule above it: the selection follows the id.
+        let text = std::fs::read_to_string(&p).unwrap().replace("    %% rule name_set invariant", "    %% rule zero_rule definition: A new first rule.\n    %% rule name_set invariant");
+        std::fs::write(&p, text).unwrap();
+        h.state_mut().apply(&ctx, Action::Reload, 0.0);
+        assert_eq!((h.state().rule, rule(&h, "core_kept")), (Some(core + 1), core + 1));
+        // Escape with nothing selected clears it.
+        h.state_mut().apply(&ctx, Action::Up, 0.0);
+        assert_eq!(h.state().rule, None);
+    }
+
+    #[test]
+    fn focusing_a_rule_opens_only_its_groups() {
+        let mut h = headless(Some(Source::View(Side::example())));
+        h.run_steps(2);
+        let ctx = h.ctx.clone();
+        let r = h.state().scene.as_ref().unwrap().diagram.rules.rules.iter().position(|r| r.id == "refund_cap").unwrap();
+        h.state_mut().apply(&ctx, Action::FocusRule(r), 0.0);
+        let scene = h.state().scene.as_ref().unwrap();
+        let open: Vec<&str> = (0..scene.grps.len()).filter(|&g| scene.grps[g].expanded).map(|g| scene.grouping.groups[g].name.as_str()).collect();
+        assert_eq!(open, ["Payments"]);
+        assert_eq!(h.state().rule, Some(r));
+    }
+
+    #[test]
+    fn search_and_the_palette_find_rules() {
+        let mut h = headless(Some(Source::View(text("m.mmd", RULES))));
+        h.run_steps(2);
+        let (a, b) = (idx(&h, "A"), idx(&h, "B"));
+        let scene = h.state().scene.as_ref().unwrap();
+        assert!(matches(scene, a, "name_set") && matches(scene, a, "#draft") && matches(scene, a, "never deleted"));
+        assert!(!matches(scene, b, "name_set"));
+        let items = h.state().palette_items();
+        assert!(items.iter().any(|i| i.title.starts_with("name_set: Every") && i.needs_query));
+        h.state_mut().search = "core_kept".into();
+        h.run_steps(2);
+        assert_eq!(shown(&h, "rule  core_kept"), 1);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU; writes PNGs for manual inspection"]
+    fn render_rules() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/screenshots/rules");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = Harness::builder()
+            .with_size(vec2(1480.0, 920.0))
+            .wgpu()
+            .build_eframe(|cc| ErApp::new(cc, Some(Source::View(Side::example()))));
+        let shot = |h: &mut Harness<'_, ErApp>, name: &str| {
+            h.run_steps(90);
+            h.render().unwrap().save(dir.join(format!("{name}.png"))).unwrap();
+        };
+        let ctx = h.ctx.clone();
+        let entity = |h: &Harness<'_, ErApp>, id: &str| h.state().scene.as_ref().unwrap().diagram.entity_index(id).unwrap();
+        let rule = |h: &Harness<'_, ErApp>, id: &str| {
+            h.state().scene.as_ref().unwrap().diagram.rules.rules.iter().position(|r| r.id == id).unwrap()
+        };
+        shot(&mut h, "1-overview");
+        let payment = entity(&h, "PAYMENT");
+        h.state_mut().apply(&ctx, Action::Reveal(payment), 0.0);
+        h.state_mut().apply(&ctx, Action::Toggle(NodeRef::Entity(payment)), 0.0);
+        shot(&mut h, "2-payment-rules-and-lifecycle");
+        let account = entity(&h, "LOYALTY_ACCOUNT");
+        h.state_mut().apply(&ctx, Action::Reveal(account), 0.0);
+        shot(&mut h, "3-decision-table");
+        let r = rule(&h, "append_only");
+        h.state_mut().apply(&ctx, Action::SelectRule(Some(r)), 0.0);
+        shot(&mut h, "4-rule-selected");
+        h.state_mut().apply(&ctx, Action::FocusRule(r), 0.0);
+        shot(&mut h, "5-rule-focused");
     }
 
     #[test]

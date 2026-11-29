@@ -1105,6 +1105,8 @@ pub struct Index {
     pub of_field: Vec<Vec<Vec<usize>>>,
     /// Per rule: the entities it reaches, ascending.
     pub reach: Vec<Vec<usize>>,
+    /// Per rule: id, kind, statement and `#tags` in lower case, to search in.
+    text: Vec<String>,
 }
 
 impl Index {
@@ -1112,6 +1114,27 @@ impl Index {
     pub fn naming(&self, e: usize) -> usize {
         self.of_entity[e].iter().filter(|(_, via)| matches!(via, Via::Anchor | Via::Target | Via::Mention)).count()
     }
+
+    /// Whether rule `r` matches a search for `query` (lower case): in its id, kind, statement
+    /// or `#tags`.
+    pub fn matches(&self, r: usize, query: &str) -> bool {
+        self.text[r].contains(query)
+    }
+}
+
+/// The entity to look at for a finding: the one its rule is filed on (else the first it reaches),
+/// or the one its lifecycle is about.
+pub fn entity_of(d: &Diagram, ix: &Index, f: &Finding) -> Option<usize> {
+    let Some(id) = &f.rule else {
+        let on_line = |l: &&Lifecycle| l.line == f.line || l.transitions.iter().any(|t| t.line == f.line);
+        return d.entity_index(&d.rules.lifecycles.iter().find(on_line)?.entity);
+    };
+    let r = d.rules.rules.iter().position(|r| r.id == *id)?;
+    let filed = d.rules.rules[r].targets.iter().find_map(|t| match t {
+        Target::Entity(e) | Target::Field(e, _) => d.entity_index(e),
+        _ => None,
+    });
+    filed.or_else(|| ix.reach[r].first().copied())
 }
 
 pub fn index(d: &Diagram) -> Index {
@@ -1119,8 +1142,11 @@ pub fn index(d: &Diagram) -> Index {
         of_entity: vec![Vec::new(); d.entities.len()],
         of_field: d.entities.iter().map(|e| vec![Vec::new(); e.attributes.len()]).collect(),
         reach: Vec::new(),
+        text: Vec::new(),
     };
     for (r, rule) in d.rules.rules.iter().enumerate() {
+        let tags: String = rule.tags.iter().map(|t| format!(" #{t}")).collect();
+        ix.text.push(format!("{} {} {}{tags}", rule.id, rule.kind.name(), rule.text).to_lowercase());
         let mut ways: Vec<(usize, Via)> = Vec::new();
         let mut fields: Vec<(usize, &str)> = Vec::new();
         for (i, t) in rule.targets.iter().enumerate() {

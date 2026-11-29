@@ -107,6 +107,8 @@ pub struct Palette {
     pub accent: Color32,
     pub neighbour: Color32,
     pub search: Color32,
+    /// What the selected business rule reaches.
+    pub rule: Color32,
     pub pk: Color32,
     pub fk: Color32,
     pub added: Color32,
@@ -133,6 +135,7 @@ impl Palette {
                 accent: Color32::from_rgb(0x5a, 0xa9, 0xff),
                 neighbour: Color32::from_rgb(0x9a, 0xc8, 0xff),
                 search: Color32::from_rgb(0xff, 0xc8, 0x3d),
+                rule: Color32::from_rgb(0xc7, 0x7d, 0xff),
                 pk: Color32::from_rgb(0xe8, 0xb8, 0x4a),
                 fk: Color32::from_rgb(0x7f, 0xb6, 0xff),
                 added: Color32::from_rgb(0x5c, 0xc9, 0x8a),
@@ -156,6 +159,7 @@ impl Palette {
                 accent: Color32::from_rgb(0x1f, 0x6f, 0xeb),
                 neighbour: Color32::from_rgb(0x5d, 0x9b, 0xf0),
                 search: Color32::from_rgb(0xe0, 0x9a, 0x00),
+                rule: Color32::from_rgb(0x8e, 0x44, 0xad),
                 pk: Color32::from_rgb(0xb0, 0x7d, 0x00),
                 fk: Color32::from_rgb(0x1f, 0x6f, 0xeb),
                 added: Color32::from_rgb(0x1f, 0x9d, 0x55),
@@ -236,6 +240,8 @@ pub struct Highlight {
     pub neighbours: HashSet<NodeRef>,
     /// Entities matching the search.
     pub search: HashSet<usize>,
+    /// What the selected business rule reaches: entities, or the collapsed groups holding them.
+    pub rule: HashSet<NodeRef>,
     pub hovered_edge: Option<usize>,
     /// Highlighted tags, by index into the diagram's tags.
     pub tags: HashSet<usize>,
@@ -320,6 +326,8 @@ impl Canvas<'_> {
     fn outline(&self, n: NodeRef, base: Stroke, search_hit: bool) -> Stroke {
         if self.hl.selected == Some(n) {
             Stroke::new(2.5, self.pal.accent)
+        } else if self.hl.rule.contains(&n) {
+            Stroke::new(2.5, self.pal.rule)
         } else if search_hit {
             Stroke::new(2.5, self.pal.search)
         } else if self.hl.neighbours.contains(&n) {
