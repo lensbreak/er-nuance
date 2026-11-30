@@ -19,8 +19,8 @@ use crate::model::{Attribute, Diagram};
 pub enum Kind {
     Definition,
     Access,
-    Derivation,
     Decision,
+    Derivation,
     Reaction,
     Transition,
     #[default]
@@ -31,8 +31,8 @@ impl Kind {
     pub const ALL: [Self; 7] = [
         Self::Definition,
         Self::Access,
-        Self::Derivation,
         Self::Decision,
+        Self::Derivation,
         Self::Reaction,
         Self::Transition,
         Self::Invariant,

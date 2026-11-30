@@ -49,12 +49,12 @@ that could fail silently produces a finding instead.
   | kind | says |
   |---|---|
   | `definition` | what a term means; enforces nothing |
-  | `access` | who may read or change which rows |
-  | `derivation` | what a value is, from other data |
-  | `decision` | what a value is, from listed cases |
+  | `access` | what depends on who is acting |
+  | `decision` | what a value is, by listing cases |
+  | `derivation` | what a value is in another way: a sum, a formula, a copy |
   | `reaction` | what the system does when an event or a point in time occurs |
-  | `transition` | which create, change, delete or status change is allowed |
-  | `invariant` | what holds in every valid state |
+  | `transition` | what depends on the operation or on what was there before |
+  | `invariant` | what can be verified on the stored data alone |
 
 - `<target>`: `ENTITY` or `ENTITY.field`, several allowed; or one `#tag` (each entity carrying it)
   or one `group <Name>` (each member, as declared in the file); without `on` the rule is about the
@@ -233,8 +233,10 @@ ernuance guide
   error with `--strict` (`definition`, `#untraced` and `#draft` are exempt). The word after the
   marker is read as far as it goes. `--since REV` lists the rules added, changed or removed since
   REV with their marker locations; with it, `--strict` asks only for the rules added or changed
-  since REV, so a project can start with rules that nothing cites yet. `--places` prints where each
-  rule is cited. Notes: a `#draft` rule that is cited; a diagram that `check` rejects.
+  since REV, so a project can start with rules that nothing cites yet: the older uncited rules
+  are named in one note and fail nothing. `--places` prints where each rule is cited. Notes: a
+  `#draft` rule that is cited; a diagram that `check` rejects; `--since` as the way out when
+  `--strict` fails without it.
 - `guide` prints `docs/rules.md`, which starts with the loop for coding agents.
 
 ## Fixes found on the way

@@ -283,17 +283,17 @@ impl Trace {
         self.rules.iter().filter(|r| !r.exempt && r.places.is_empty())
     }
 
-    /// Whether a rule has to be cited: when strict, and then every rule, or with a revision to
-    /// compare with only a rule that was added or changed since.
-    fn due(&self, rule: &Traced) -> bool {
+    /// Whether this run asks about a rule: every rule, or with a revision to compare with only
+    /// a rule that was added or changed since.
+    fn asked(&self, rule: &Traced) -> bool {
         let differs = |since: &Since| since.changes.iter().any(|c| c.id == rule.id && c.status != "removed");
-        self.strict && self.since.as_ref().is_none_or(differs)
+        self.since.as_ref().is_none_or(differs)
     }
 
-    /// Whether the trace fails: a citation names no rule, or nothing cites a rule that has to be
-    /// cited.
+    /// Whether the trace fails: a citation names no rule, or, when strict, nothing cites a rule
+    /// this run asks about.
     pub fn failed(&self) -> bool {
-        !self.unknown.is_empty() || self.untraced().any(|r| self.due(r))
+        !self.unknown.is_empty() || (self.strict && self.untraced().any(|r| self.asked(r)))
     }
 
     /// `FILE:LINE: severity[code]: message` per problem, a note per rule that differs since the
@@ -312,8 +312,11 @@ impl Trace {
             let _ = writeln!(out, "{}:{}: error[unknown-marker]: {}", u.file, u.line, u.message);
         }
         let under = self.roots.join(", ");
-        for r in self.untraced() {
-            let level = if self.due(r) { "error" } else { "warning" };
+        // With a revision to compare with, the rules from before it are not what this run asks
+        // about: they get one line at the end, and no advice.
+        let (asked, older): (Vec<&Traced>, Vec<&Traced>) = self.untraced().partition(|r| self.asked(r));
+        let level = if self.strict { "error" } else { "warning" };
+        for r in &asked {
             let _ = writeln!(
                 out,
                 "{}:{}: {level}[untraced]: rule `{}` is not cited as `{}{}` under {under}: cite it where it is implemented, or tag it `#draft` or `#untraced`",
@@ -329,6 +332,12 @@ impl Trace {
                 let _ = writeln!(out, "{}:{}: note[cited]: rule `{}` is cited in {}", self.file, r.line, r.id, listed(&r.places));
             }
         }
+        // Why a rule needs no citation, if it needs none.
+        let exemption = |id: &str| {
+            let rule = self.rules.iter().find(|r| r.id == id && r.exempt)?;
+            let tag = |t: &str| rule.tags.iter().any(|x| x == t);
+            Some(if tag("draft") { "it is a `#draft`" } else if tag("untraced") { "it is `#untraced`" } else { "it is a definition" })
+        };
         for (c, revision) in self.since.iter().flat_map(|s| s.changes.iter().map(move |c| (c, &s.revision))) {
             let at = c.line.map(|l| format!(":{l}")).unwrap_or_default();
             let what = match (c.status, &c.what) {
@@ -337,19 +346,33 @@ impl Trace {
                 (_, Some(what)) => format!("changed since {revision} ({what})"),
                 (_, None) => format!("changed since {revision}"),
             };
-            let cited = match (c.status, c.places.is_empty()) {
-                (_, true) => "nothing cites it".to_owned(),
-                ("removed", false) => format!("still cited in {}", listed(&c.places)),
-                (_, false) => format!("look again at {}", listed(&c.places)),
+            let cited = match (c.status, c.places.is_empty(), exemption(&c.id)) {
+                ("removed", false, _) => format!("still cited in {}", listed(&c.places)),
+                ("added", false, _) => format!("cited in {}", listed(&c.places)),
+                (_, false, _) => format!("look again at {}", listed(&c.places)),
+                (_, true, Some(why)) => format!("nothing cites it, and nothing has to: {why}"),
+                (_, true, None) => "nothing cites it".to_owned(),
             };
             let _ = writeln!(out, "{}{at}: note[{}]: rule `{}` {what}: {cited}", self.file, c.status, c.id);
         }
-        let due = self.rules.iter().filter(|r| !r.exempt).count();
-        let (cited, exempt) = (due - self.untraced().count(), self.rules.len() - due);
-        let _ = write!(out, "{}: {cited} of {} cited; {} read under {under}", self.file, counted(due, "rule"), counted(self.files, "file"));
-        if exempt > 0 {
-            let _ = write!(out, "; {exempt} need{} no citation", if exempt == 1 { "s" } else { "" });
+        if let (Some(since), false) = (&self.since, older.is_empty()) {
+            let ids: Vec<String> = older.iter().map(|r| format!("`{}`", r.id)).collect();
+            let _ = writeln!(out, "{}: note[untraced]: not cited, and the same as at {}: {}", self.file, since.revision, ids.join(", "));
         }
+        if self.strict && self.since.is_none() && !asked.is_empty() {
+            let _ = writeln!(out, "{}: note[since]: to ask only for the rules added or changed since a git revision, add `--since REV`", self.file);
+        }
+        // Every rule is cited, or is not and should be, or needs no citation.
+        let cited = self.rules.iter().filter(|r| !r.places.is_empty()).count();
+        let needless = self.rules.iter().filter(|r| r.exempt && r.places.is_empty()).count();
+        let _ = write!(out, "{}: {cited} of {} cited", self.file, counted(self.rules.len(), "rule"));
+        if asked.len() + older.len() > 0 {
+            let _ = write!(out, ", {} not cited", asked.len() + older.len());
+        }
+        if needless > 0 {
+            let _ = write!(out, ", {needless} need{} no citation", if needless == 1 { "s" } else { "" });
+        }
+        let _ = write!(out, "; {} read under {under}", counted(self.files, "file"));
         if !self.unknown.is_empty() {
             let _ = write!(out, "; {}", counted(self.unknown.len(), "unknown marker"));
         }
@@ -430,7 +453,7 @@ mod tests {
         assert_eq!(
             text(dir.path(), &t),
             "src/refund.ts:3: error[unknown-marker]: `rule:refund_cup` names no rule; did you mean `refund_cap`?\n\
-             docs/model.mmd: 2 of 2 rules cited; 2 files read under src; 3 need no citation; 1 unknown marker; 1 file not read\n"
+             docs/model.mmd: 2 of 5 rules cited, 3 need no citation; 2 files read under src; 1 unknown marker; 1 file not read\n"
         );
         assert!(t.failed());
         let v: serde_json::Value = serde_json::from_str(&t.json()).unwrap();
@@ -453,12 +476,15 @@ mod tests {
         assert_eq!(
             text(dir.path(), &lenient),
             "docs/model.mmd:6: warning[untraced]: rule `refund_cap_frozen` is not cited as `rule:refund_cap_frozen` under tests: cite it where it is implemented, or tag it `#draft` or `#untraced`\n\
-             docs/model.mmd: 1 of 2 rules cited; 1 file read under tests; 3 need no citation\n"
+             docs/model.mmd: 1 of 5 rules cited, 1 not cited, 3 need no citation; 1 file read under tests\n"
         );
         assert!(!lenient.failed());
         let strict = run(dir.path(), &["tests"], true);
         assert!(text(dir.path(), &strict).starts_with("docs/model.mmd:6: error[untraced]: "));
         assert!(strict.failed());
+        // It fails on a rule that may be older than the work at hand: the way out is named.
+        assert!(text(dir.path(), &strict).contains("\ndocs/model.mmd: note[since]: to ask only for the rules added or changed since a git revision, add `--since REV`\n"));
+        assert!(!text(dir.path(), &lenient).contains("note[since]"));
         // A definition, a draft and a rule that says it is not traced are never missed.
         assert!(!text(dir.path(), &strict).contains("money_terms") && !text(dir.path(), &strict).contains("later_rule"));
     }
@@ -471,7 +497,7 @@ mod tests {
         assert_eq!(text(dir.path(), &again).lines().next(), once.lines().next());
         assert_eq!(again.rules[0].places.len(), 2, "each place once");
         let file = run(dir.path(), &["src/db/001.sql", "tests"], false);
-        assert_eq!(text(dir.path(), &file), "docs/model.mmd: 2 of 2 rules cited; 2 files read under src/db/001.sql, tests; 3 need no citation\n");
+        assert_eq!(text(dir.path(), &file), "docs/model.mmd: 2 of 5 rules cited, 3 need no citation; 2 files read under src/db/001.sql, tests\n");
         // A root is read whatever its name; a root that is not there is a mistake of the caller.
         let hidden = run(dir.path(), &["src/.cache"], false);
         assert_eq!(hidden.unknown[0].id, "hidden");
@@ -529,7 +555,7 @@ mod tests {
              model.mmd:5: note[changed]: rule `refund_cap` changed since v1 (statement): look again at src/a.sql:1\n\
              model.mmd:9: note[added]: rule `gift_cap` is new since v1: nothing cites it\n\
              model.mmd: note[removed]: rule `refund_cap_frozen` is gone since v1: still cited in src/a.sql:2\n\
-             model.mmd: 1 of 2 rules cited; 1 file read under src; 3 need no citation; 1 unknown marker\n"
+             model.mmd: 1 of 5 rules cited, 1 not cited, 3 need no citation; 1 file read under src; 1 unknown marker\n"
         );
         let v: serde_json::Value = serde_json::from_str(&since("v1").unwrap().json()).unwrap();
         assert_eq!(v["since"]["revision"], "v1");
@@ -540,6 +566,11 @@ mod tests {
         let all = since("v0").unwrap();
         let statuses: Vec<&str> = all.since.as_ref().unwrap().changes.iter().map(|c| c.status).collect();
         assert_eq!(statuses, ["added"; 5]);
+        // A rule that needs no citation says so, instead of looking like something left undone.
+        let all = text(f.dir.path(), &all);
+        assert!(all.contains("note[added]: rule `money_terms` is new since v0: nothing cites it, and nothing has to: it is a definition\n"), "{all}");
+        assert!(all.contains("rule `later_rule` is new since v0: nothing cites it, and nothing has to: it is a `#draft`\n"), "{all}");
+        assert!(all.contains("rule `by_hand` is new since v0: nothing cites it, and nothing has to: it is `#untraced`\n"), "{all}");
         assert!(since("nope").unwrap_err().contains("unknown revision"));
         // Outside a repository there is nothing to compare with.
         let dir = project();
@@ -567,16 +598,20 @@ mod tests {
             let lines = text(f.dir.path(), t);
             lines.lines().filter(|l| l.contains("[untraced]")).map(|l| l.split(": rule ").next().unwrap().to_owned()).collect()
         };
-        // The older rule that nothing cites is a warning, the new one an error.
+        // The new rule is an error. The older one is not what this run asks about: it is named
+        // in one line at the end, without advice that would have someone tag it.
+        let older = "model.mmd: note[untraced]: not cited, and the same as at base: `refund_cap_frozen`";
         let since_base = run(Some("base"));
-        assert_eq!(levels(&since_base), ["model.mmd:6: warning[untraced]", "model.mmd:10: error[untraced]"]);
+        assert_eq!(levels(&since_base), ["model.mmd:10: error[untraced]", older]);
         assert!(since_base.failed());
         // Without a revision every rule is asked for.
         assert_eq!(levels(&run(None)), ["model.mmd:6: error[untraced]", "model.mmd:10: error[untraced]"]);
-        // The new rule is cited: the gate is open, the older rule is still listed.
+        // The new rule is cited: the gate is open, the older rule is still named.
         f.write("src/a.sql", "-- rule:refund_cap\n-- rule:gift_cap\n");
         let cited = run(Some("base"));
-        assert_eq!(levels(&cited), ["model.mmd:6: warning[untraced]"]);
+        assert_eq!(levels(&cited), [older]);
+        assert!(text(f.dir.path(), &cited).starts_with("model.mmd:10: note[added]: rule `gift_cap` is new since base: cited in src/a.sql:2\n"));
+        assert!(text(f.dir.path(), &cited).ends_with("model.mmd: 2 of 6 rules cited, 1 not cited, 3 need no citation; 1 file read under src\n"));
         assert!(!cited.failed() && run(None).failed());
     }
 
@@ -593,7 +628,7 @@ mod tests {
              docs/model.mmd:5: note[cited]: rule `refund_cap` is cited in src/db/001.sql:1, tests/refund.test.ts:1\n\
              docs/model.mmd:6: note[cited]: rule `refund_cap_frozen` is cited in src/db/001.sql:3\n\
              docs/model.mmd:8: note[cited]: rule `later_rule` is cited in tests/later.test.ts:1\n\
-             docs/model.mmd: 2 of 2 rules cited; 3 files read under src/db, tests; 3 need no citation\n"
+             docs/model.mmd: 3 of 5 rules cited, 2 need no citation; 3 files read under src/db, tests\n"
         );
         assert!(!t.failed(), "notes are no failure");
         let v: serde_json::Value = serde_json::from_str(&t.json()).unwrap();

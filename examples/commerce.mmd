@@ -25,7 +25,7 @@ erDiagram
     %% describe PRICE: #derived The effective price of a variant in a price list.
     %% describe AUDIT_LOG: #append-only #pii Who did what, and when.
 
-    %% Business rules (in the details panel of the entities they reach; see docs/rules.md).
+    %% Business rules, shown in the details panel of the entities they reach. `ernuance guide` explains these lines.
     %% rule append_only transition on #append-only: Rows are only inserted, never updated or deleted; a correction is a new row.
     %% rule derived_values transition on #derived: A derived value is written by the system only, never by a user.
     %% rule pii_erasure reaction on #pii: When a customer asks for erasure, their personal data is anonymised within 30 days; what bookkeeping law requires is kept.

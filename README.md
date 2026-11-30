@@ -165,7 +165,7 @@ erDiagram
     %% rule loyalty_tier case: points>=1000 => tier=silver
 ```
 
-- A rule has an id, a kind (`definition`, `access`, `derivation`, `decision`, `reaction`,
+- A rule has an id, a kind (`definition`, `access`, `decision`, `derivation`, `reaction`,
   `transition` or `invariant`) and says what it is `on`: entities, fields, one `#tag` (every entity
   carrying it) or one `group`. Without `on` it is about the whole model. The statement is one
   sentence; a backticked `ENTITY.field` in it is a mention and is checked like a target.

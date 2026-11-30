@@ -598,11 +598,16 @@ fn entity_md(out: &mut String, d: &Diagram, ix: &Index, e: usize) {
         out.push_str("| field | type | keys | notes | rules |\n|---|---|---|---|---|\n");
         for (a, attr) in ent.attributes.iter().enumerate() {
             let rules: Vec<&str> = ix.of_field[e][a].iter().map(|&r| d.rules.rules[r].id.as_str()).collect();
-            // A comment that was read as a closed list of options says so: values are checked
-            // against it. Anything else is shown as written.
-            let notes = match rules::options(attr) {
-                Some(options) => format!("one of: {}", cell(&options.join(", "))),
-                None => cell(attr.comment.as_deref().unwrap_or_default()),
+            // A comment that was read as a list of options says so: values are checked against
+            // a closed one, and an open one (`a | b | ...`) names some. Anything else is shown
+            // as written.
+            let notes = match (rules::options(attr), attr.enum_options()) {
+                (Some(options), _) => format!("one of: {}", cell(&options.join(", "))),
+                (None, Some(list)) => {
+                    let named: Vec<&str> = list.split(" | ").filter(|o| *o != "...").collect();
+                    format!("among others: {}", cell(&named.join(", ")))
+                }
+                (None, None) => cell(attr.comment.as_deref().unwrap_or_default()),
             };
             let _ = writeln!(out, "| {} | {} | {} | {notes} | {} |", cell(&attr.name), cell(&attr.ty), attr.keys.join(", "), rules.join(", "));
         }
@@ -994,6 +999,9 @@ mod tests {
         let loose = SHOP.replace("\"pending | captured | refunded\"", "\"pending, captured or refunded\"");
         let text = context("shop.mmd", &parse_any(&loose), &ask(&["PAYMENT"])).unwrap();
         assert!(text.contains("| status | string |  | pending, captured or refunded | tier_of |\n"), "not a list: as written\n{text}");
+        let open = SHOP.replace("\"pending | captured | refunded\"", "\"pending | captured | ...\"");
+        let text = context("shop.mmd", &parse_any(&open), &ask(&["PAYMENT"])).unwrap();
+        assert!(text.contains("| status | string |  | among others: pending, captured | tier_of |\n"), "an open list\n{text}");
         let text = context("shop.mmd", &d, &ask(&["PAYMENT.status"])).unwrap();
         assert!(text.contains("Relationships:\n\n- PAYMENT (1) -- \"refunded by\" -- (0..*) REFUND\n- CUSTOMER (1) .. \"pays\" .. (0..*) PAYMENT\n"), "{text}");
         assert!(text.contains("## Neighbours\n\n- REFUND (1 field, 1 rule)\n- CUSTOMER (0 fields, 1 rule)\n"), "{text}");
