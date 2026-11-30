@@ -15,6 +15,7 @@ use crate::vcs::{self, Rev};
     name = "ernuance",
     version,
     about = "Navigate large Mermaid ER diagrams",
+    after_help = "`ernuance [FILE]` and `ernuance diff` open a window. The commands `check`, `context`, `export`, `trace` and `guide` print and exit; `ernuance guide` is the reference for business rules.",
     args_conflicts_with_subcommands = true
 )]
 struct Cli {
@@ -117,7 +118,8 @@ enum Command {
     ///   error[unknown-marker]   a citation that names no rule
     ///   warning[untraced]       a rule that nothing cites (an error with --strict)
     ///
-    /// Rules of kind `definition` and rules tagged #untraced or #draft need no citation.
+    /// Rules of kind `definition` need no citation, nor do rules tagged #draft (not built
+    /// yet) or #untraced (enforced outside the files that are read).
     /// Not read: hidden folders, node_modules, target, dist, build, symbolic links, Markdown
     /// and Mermaid files, files over 1 MiB and files that are not UTF-8.
     /// Exit status: 0, 1 when it reports an error, 2 when something cannot be read.
@@ -135,9 +137,13 @@ enum Command {
         /// What stands in front of the id of a rule in code.
         #[arg(long, value_name = "TEXT", default_value = "rule:")]
         marker: String,
-        /// A rule that nothing cites is an error.
+        /// A rule that nothing cites is an error. With --since: only a rule that was added or
+        /// changed since REV, so a project can start with rules that nothing cites yet.
         #[arg(long)]
         strict: bool,
+        /// Also print where each rule is cited.
+        #[arg(long)]
+        places: bool,
         #[arg(long, value_enum, default_value_t = Format::Text)]
         format: Format,
         /// Write to FILE as UTF-8 instead of printing (Windows PowerShell re-encodes `>`).
@@ -262,6 +268,7 @@ where
             since,
             marker,
             strict,
+            places,
             format,
             output,
         }) => load_er(&file).and_then(|(_, d)| {
@@ -270,6 +277,7 @@ where
                 marker: &marker,
                 since: since.as_deref(),
                 strict,
+                places,
             };
             let trace = crate::trace::trace(&file, &d, &request)?;
             let text = match format {
@@ -599,7 +607,9 @@ mod tests {
         std::fs::write(code.join("a.sql"), "-- rule:name_set\n-- req name_sat\n").unwrap();
         let p = printed(run(&["trace", m, "--in", src, "--strict"]).unwrap());
         assert_eq!(p.status, 0);
-        assert!(p.text.contains("m.mmd: 1 of 1 rule cited in 1 file under "), "{}", p.text);
+        assert!(p.text.contains("m.mmd: 1 of 1 rule cited; 1 file read under "), "{}", p.text);
+        let p = printed(run(&["trace", m, "--in", src, "--places"]).unwrap());
+        assert!(p.text.contains("m.mmd:6: note[cited]: rule `name_set` is cited in "), "{}", p.text);
         // Another marker, as one JSON document.
         let p = printed(run(&["trace", m, "--in", src, "--marker", "req ", "--format", "json"]).unwrap());
         let v: serde_json::Value = serde_json::from_str(&p.text).unwrap();
