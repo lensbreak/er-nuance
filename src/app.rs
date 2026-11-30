@@ -13,7 +13,7 @@ use crate::grouping::GroupingMode;
 use crate::model::{Diagram, RelKind};
 use crate::palette::{CommandPalette, Item};
 use crate::picker::{Picked, Picker, Purpose};
-use crate::scene::{Font, Hit, Measure, NodeRef, SavedLayout, Scene, Which};
+use crate::scene::{Font, Hit, Measure, NodeRef, RULE_MARK, SavedLayout, Scene, Which};
 use crate::editor::{self, Editor};
 use crate::roadmap::{Plan, Rating, RatingKind};
 use crate::roadmap_edit::Change;
@@ -2654,8 +2654,19 @@ impl ErApp {
                                         .monospace()
                                         .color(ui.visuals().warn_fg_color),
                                 );
-                                let name =
-                                    ui.label(status_text(ui, a.name.as_str(), st).monospace());
+                                // After the name: the mark of a field that business rules name.
+                                let name = ui
+                                    .horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        let name = ui.label(status_text(ui, a.name.as_str(), st).monospace());
+                                        let rules = rule_ids(scene, e, i);
+                                        if !rules.is_empty() {
+                                            let violet = Palette::new(ui.visuals().dark_mode).rule;
+                                            ui.label(RichText::new(RULE_MARK).color(violet)).on_hover_text(format!("named by {rules}"));
+                                        }
+                                        name
+                                    })
+                                    .inner;
                                 if let Some(c) = &a.comment {
                                     match ad
                                         .and_then(|d| d.old.as_ref())
@@ -3490,6 +3501,12 @@ fn entity_row(
     });
 }
 
+/// The ids of the business rules that name field `f` of entity `e`: `refund_cap, tier_of`.
+fn rule_ids(scene: &Scene, e: usize, f: usize) -> String {
+    let ids = scene.rules.of_field[e][f].iter().map(|&r| scene.diagram.rules.rules[r].id.as_str());
+    ids.collect::<Vec<_>>().join(", ")
+}
+
 fn description_job(ui: &egui::Ui, text: &str, wrap: f32) -> egui::text::LayoutJob {
     let v = ui.visuals();
     let size = egui::TextStyle::Body.resolve(ui.style()).size;
@@ -3566,6 +3583,11 @@ fn node_tooltip(ui: &mut egui::Ui, scene: &Scene, n: NodeRef, field: Option<usiz
             }
             if let Some(c) = &a.comment {
                 ui.label(c);
+            }
+            let rules = rule_ids(scene, e, f);
+            if !rules.is_empty() {
+                let violet = Palette::new(ui.visuals().dark_mode).rule;
+                ui.label(RichText::new(format!("{RULE_MARK} {rules}")).color(violet));
             }
         }
         (NodeRef::Entity(e), None) => {
@@ -4343,7 +4365,9 @@ mod screenshots {
         let used: String = [
             include_str!("../examples/commerce.mmd"),
             include_str!("app.rs"),
+            include_str!("app/rule_view.rs"),
             include_str!("canvas.rs"),
+            include_str!("scene.rs"),
             include_str!("diff.rs"),
             include_str!("roadmap.rs"),
             include_str!("canvas_roadmap.rs"),
@@ -5155,9 +5179,11 @@ mod screenshots {
         assert_eq!((shown(&h, "all_ids"), shown(&h, "name_set"), shown(&h, "core_kept")), (0, 1, 1));
         assert_eq!(shown(&h, "why: Lists show it."), 1);
         assert_eq!((shown(&h, "Lifecycle of name"), shown(&h, "draft → dropped, final (when reviewed)")), (1, 1));
+        // The field a rule names carries the mark, in the list of fields.
+        assert_eq!((shown(&h, RULE_MARK), rule_ids(h.state().scene.as_ref().unwrap(), a, 1)), (1, "name_set".to_owned()));
         h.state_mut().selected = Some(NodeRef::Entity(b));
         h.run_steps(2);
-        assert_eq!(shown(&h, "name_set"), 0, "B has no rules");
+        assert_eq!((shown(&h, "name_set"), shown(&h, RULE_MARK)), (0, 0), "B has no rules");
     }
 
     #[test]
