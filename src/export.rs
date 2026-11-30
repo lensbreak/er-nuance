@@ -1068,4 +1068,58 @@ mod tests {
         assert!(GUIDE.starts_with("# Business rules in ER Nuance\n") && GUIDE.contains("## For coding agents"));
         assert!(GUIDE.is_ascii(), "a shell that re-encodes output cannot damage it");
     }
+
+    /// A file is read again while someone types in it, and an agent may write anything. Whatever
+    /// a rule line becomes, reading, checking, printing, comparing and renaming must not panic.
+    #[test]
+    fn mangled_rule_lines_are_read_checked_printed_and_renamed_without_a_panic() {
+        // What a slip puts into a line: the marks of the format, and characters of several bytes.
+        const BITS: [&str; 40] = [
+            "`", "\"", ":", "#", "%%", "=>", "..", "..<", "|", "=", "<", ">=", "!=", ".", ",", " ", "[*]", "-->", "on ", "rule ",
+            "case: ", "why: ", "example: ", "lifecycle ", "{", "}", "ä", "→", "😀", "\t", "*", "rule:", "otherwise", "group ", "(", ")",
+            "\u{feff}", "'", "“", "\r",
+        ];
+        // A small generator of numbers, so that a failure can be repeated.
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % below.max(1) as u64) as usize
+        };
+        let base = parse_any(SHOP);
+        let lines: Vec<&str> = SHOP.lines().collect();
+        let rule_lines: Vec<usize> = (0..lines.len()).filter(|&l| lines[l].contains("%%")).collect();
+        for round in 0..800 {
+            let mut text: Vec<String> = lines.iter().map(|l| (*l).to_owned()).collect();
+            for _ in 0..=next(3) {
+                let at = rule_lines[next(rule_lines.len())];
+                let line = text[at].clone();
+                let cuts: Vec<usize> = line.char_indices().map(|(i, _)| i).chain([line.len()]).collect();
+                let (a, b) = (cuts[next(cuts.len())], cuts[next(cuts.len())]);
+                let (from, to) = (a.min(b), a.max(b));
+                text[at] = match next(6) {
+                    0 => format!("{}{}", &line[..from], &line[to..]),
+                    1 => format!("{}{}{}", &line[..from], BITS[next(BITS.len())], &line[from..]),
+                    2 => format!("{}{}{}", &line[..from], BITS[next(BITS.len())], &line[to..]),
+                    3 => line[..from].to_owned(),
+                    4 => format!("{line}\n{}", lines[rule_lines[next(rule_lines.len())]]),
+                    _ => format!("{}{}{}{}", &line[..from], BITS[next(BITS.len())], BITS[next(BITS.len())], &line[from..]),
+                };
+            }
+            let text = text.join(if round % 5 == 0 { "\r\n" } else { "\n" });
+            let d = parse_any(&text);
+            let report = Report::new("m.mmd", &d);
+            let _ = (report.text(), report.json(), model_json("m.mmd", &d), rulebook("m.mmd", &d));
+            let _ = context("m.mmd", &d, &Selection::default());
+            let _ = context("m.mmd", &d, &Selection { names: vec!["PAYMENT".into()], rules: d.rules.rules.iter().map(|r| r.id.clone()).collect(), ..Default::default() });
+            let _ = (crate::diff::diff(&base, &d), crate::diff::diff(&d, &base));
+            // What the app does to rule lines when the model is edited.
+            let _ = crate::er_edit::rename_entity(&text, "PAYMENT", "PAID");
+            let _ = crate::er_edit::rename_entity(&text, "p", "PERSON");
+            let field = crate::model::Attribute { ty: "string".into(), name: "state".into(), ..Default::default() };
+            let _ = crate::er_edit::set_field(&text, "PAYMENT", 2, "status", Some(&field));
+            let _ = crate::er_edit::remove_entity(&text, "REFUND");
+        }
+    }
 }
