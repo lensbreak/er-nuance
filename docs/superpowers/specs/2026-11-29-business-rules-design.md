@@ -1,6 +1,6 @@
 # Business rules — design
 
-Status: proposal for review, 2026-11-29.
+Status: proposal for review, 2026-11-29; implemented as described on the branch `business-rules`.
 
 ## Goal
 
@@ -166,12 +166,14 @@ without `on`, `->` for `-->`, spaces or `==` in a condition, `else` for `otherwi
 ## Viewing
 
 - Details panel: the rules of the selected entity, grouped "On this entity", "Also affects it",
-  "Via #tag", "Via group"; decision rules as a grid; lifecycles as `state → next, next`; `§` on
-  fields that rules name. Nothing selected: the model-wide rules.
+  "Via a tag", "Via its group"; decision rules as a grid; lifecycles as `state → next, next`; `§`
+  on fields that rules name. Nothing selected: the model-wide rules, or the selected rule with the
+  entities it reaches.
 - Left panel, plain ER view: "Issues (n) — N / Shift+N" and "Rules (n)". Click selects a rule,
   double-click expands only its groups. In diff mode the issues of the new version join Changes.
-- Canvas: `§n` after the tag chips; a selected rule outlines every entity it reaches. Neither badge
-  nor marker is clickable (hit-testing is by row).
+- Canvas: a `§n` chip after the tag chips, a `§` at the end of the row of a field that a rule
+  names; a selected rule outlines every entity it reaches (the collapsed group, when the entity is
+  inside one). Neither badge nor marker is clickable (hit-testing is by row).
 - Search and the command palette find rules by id, text and tag. The status line gains
   "· n rules · m issues" when non-zero.
 - Roadmaps have no rules; a rule line in a flowchart is a parser warning.
@@ -199,16 +201,23 @@ ernuance guide
 ```
 
 - Exit 0 clean, 1 findings at error level (warnings too with `--deny-warnings` / `--strict`), 2
-  usage or I/O. Text findings are `FILE:LINE: severity[code]: message`.
+  usage or I/O. Text findings are `FILE:LINE: severity[code]: message`; what the parser could not
+  read of the diagram itself is `warning[diagram]`.
 - Every command takes `-o FILE` and then writes UTF-8 itself; JSON escapes non-ASCII. Windows
   PowerShell re-encodes what a program prints into a pipe or a redirect.
 - `context` prints the named entities with fields and relationships, their neighbours, and every
-  rule, lifecycle and table reaching them.
+  rule, lifecycle and table reaching them, with the rules about the whole model and the rules those
+  refer to (a term in a table, `rule:<id>` in a text). Without a selection it prints the map: every
+  entity and rule in a line. An unknown name is an error that says what is close.
+- `export` prints the model as JSON (entities with fields and the rules reaching them,
+  relationships, groups, rules with what each reaches and how, lifecycles, findings) or the rules as
+  a Markdown rulebook, each under what it is filed on, decision tables as tables.
 - `trace` walks the roots (default `.`), skipping hidden directories, `node_modules`, `target`,
-  `dist`, `build`, `.next`, symlinks, files over 1 MiB, non-UTF-8, Markdown and Mermaid files. It
-  reports rules without a marker (`definition`, `#untraced` and `#draft` are exempt) and markers
-  naming no rule. `--since REV` lists the rules added, changed or removed since REV with their
-  marker locations.
+  `dist`, `build`, symlinks, files over 1 MiB, non-UTF-8, Markdown and Mermaid files. A marker
+  naming no rule is `error[unknown-marker]`; a rule without a marker is `warning[untraced]`, an
+  error with `--strict` (`definition`, `#untraced` and `#draft` are exempt). The word after the
+  marker is read as far as it goes. `--since REV` lists the rules added, changed or removed since
+  REV with their marker locations.
 - `guide` prints `docs/rules.md`, which ends with the loop for coding agents.
 
 ## Fixes found on the way
@@ -229,6 +238,8 @@ ernuance guide
 - `cli.rs`, `export.rs`, `trace.rs`: exit codes, report format, JSON shape, walk skips, markers,
   `--since` against a temporary repository.
 - `app.rs`: headless tests for the panels, N / Shift+N, highlight, search, palette, undo.
-- `examples/commerce.mmd` gains rules and must stay free of warnings and findings.
-
-Not done by Claude without asking: pushing the branch, opening the pull request.
+- `examples/commerce.mmd` gains rules and must stay free of warnings and findings; so must the
+  example in the README.
+- By hand: the example with its rule lines is rendered once by Mermaid itself, which draws the
+  diagram and none of the rules.
+- Not done by Claude without asking: pushing the branch, opening the pull request.
