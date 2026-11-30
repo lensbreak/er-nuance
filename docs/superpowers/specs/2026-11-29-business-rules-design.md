@@ -106,7 +106,7 @@ that could fail silently produces a finding instead.
 |---|---|---|
 | `src/rules.rs` (new, pure) | the grammar (`directive`, `target`, `target_spans`, `mention_spans`, `Display`), `Rule`, `Kind`, `Target`, `Lifecycle`, `Rules`, `fold`, `check(&Diagram) -> Vec<Finding>`, `index(&Diagram) -> Index` | `model` |
 | `src/decision.rs` (new, pure) | `Case`, `Cond`, `parse_case`, name binding, overlap / gap analysis, example evaluation, `table(&Rule)` for grids and Markdown | `rules` |
-| `src/app/rule_view.rs` (new) | view-only widgets: rules of an entity, rule card, lifecycle lines, decision grid, Rules / Issues panel | `scene` |
+| `src/app/rule_view.rs` (new) | view-only widgets: the rules of an entity as rows that open, a rule in full, lifecycle rows, decision grid, the filter by kind, Rules / Issues panel | `scene` |
 | `src/export.rs` (new, native) | check report, JSON export (`version: 1`), Markdown rulebook, focused context | `rules`, `serde` |
 | `src/trace.rs` (new, native) | walk, `rule:<id>` markers, report, `--since` | `vcs`, `diff` |
 | `model.rs` | `Diagram.rules: rules::Rules` | |
@@ -178,12 +178,28 @@ without `on`, `->` for `-->`, spaces or `==` in a condition, `else` for `otherwi
 
 ## Viewing
 
-- Details panel: the rules of the selected entity, grouped "On this entity", "Also affects it",
-  "Via a tag", "Via its group"; decision rules as a grid; lifecycles as `state → next, next`; `§`
-  on fields that rules name. Nothing selected: the model-wide rules, or the selected rule with the
+- Details panel of an entity, in a model with rules or lifecycles: three tabs, *Fields*, *Rules*,
+  *Relationships*, each with how many it holds. Rules are texts to read and there may be many of
+  them, so they get the panel to themselves; fields that rules name carry a `§` that leads to the
+  *Rules* tab. A dot on a tab says that its part differs (diff mode) or that its rules have an
+  issue; N / Shift+N land on such a tab. A model without rules has no tabs: its panel is as it was,
+  the fields and below them the relationships.
+- The *Rules* tab: the lifecycles of the entity (per state a row of the states that may follow it,
+  the initial state filled, the label of a transition on a line of its own), then the rules,
+  grouped "On this entity", "Also affects it", "Via a tag", "Via its group". A rule is a row that
+  opens. Closed: id, tags, a mark when it has an issue, its kind as a pill at the right edge, and
+  as much of the statement as fits a line. Open: the statement, then the details as two columns
+  (the words `on`, `why`, `accepts`, `rejects`, `example`, and beside them their texts, which all
+  start in one line), the table of a decision as a grid, and its findings. A rule that differs or
+  has an issue starts open. Above the list: *open all* / *close all*, and a chip per kind (in the
+  look of the tag chips) that shows that kind alone; the choice is kept from entity to entity.
+- Nothing selected: the model-wide rules as such rows, or the selected rule in full with the
   entities it reaches.
-- Left panel, plain ER view: "Issues (n) — N / Shift+N" and "Rules (n)". Click selects a rule,
-  double-click expands only its groups. In diff mode the issues of the new version join Changes.
+- Left panel, plain ER view: "Issues (n) — N / Shift+N" and "Rules (n)", each rule with a dot in
+  the color of its kind. Click selects a rule, double-click expands only its groups. In diff mode
+  the issues of the new version join Changes.
+- Painted text (pills, lifecycle states, the words of the details) announces itself as a label, so
+  that screen readers and tests find it.
 - Canvas: a `§n` chip after the tag chips, a `§` at the end of the row of a field that a rule
   names; a selected rule outlines every entity it reaches (the collapsed group, when the entity is
   inside one). Neither badge nor marker is clickable (hit-testing is by row).
@@ -256,7 +272,8 @@ ernuance guide
 - `diff.rs`: match by id; reorder is no change; a rule-only change is a difference.
 - `cli.rs`, `export.rs`, `trace.rs`: exit codes, report format, JSON shape, walk skips, markers,
   `--since` against a temporary repository.
-- `app.rs`: headless tests for the panels, N / Shift+N, highlight, search, palette, undo.
+- `app.rs`: headless tests for the panels (the tabs, rows that a click opens and closes, the chips
+  that show one kind alone), N / Shift+N, highlight, search, palette, undo.
 - `examples/commerce.mmd` gains rules and must stay free of warnings and findings; so must the
   example in the README.
 - By hand: the example with its rule lines is rendered once by Mermaid itself, which draws the

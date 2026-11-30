@@ -16,6 +16,7 @@ use crate::picker::{Picked, Picker, Purpose};
 use crate::scene::{Font, Hit, Measure, NodeRef, RULE_MARK, SavedLayout, Scene, Which};
 use crate::editor::{self, Editor};
 use crate::roadmap::{Plan, Rating, RatingKind};
+use crate::rules::Kind;
 use crate::roadmap_edit::Change;
 use crate::source::{Side, Source};
 use crate::vcs::{self, Rev};
@@ -79,6 +80,28 @@ enum Drag {
     Link { from: usize, kind: RelKind },
 }
 
+/// The parts of the details panel of an entity: one is shown at a time, so that a long list of
+/// rules has the panel to itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Tab {
+    #[default]
+    Fields,
+    Rules,
+    Relationships,
+}
+
+impl Tab {
+    const ALL: [Self; 3] = [Self::Fields, Self::Rules, Self::Relationships];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Fields => "Fields",
+            Self::Rules => "Rules",
+            Self::Relationships => "Relationships",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Action {
     Select(Option<NodeRef>),
@@ -123,6 +146,10 @@ pub(crate) enum Action {
     SelectRule(Option<usize>),
     /// Expand exactly the groups holding what this rule reaches; select it.
     FocusRule(usize),
+    /// Show this part of the details panel of an entity.
+    DetailsTab(Tab),
+    /// List the business rules of this kind alone (or of every kind).
+    OnlyKind(Option<Kind>),
     /// Compare the current file's working tree with HEAD.
     CompareHead,
     /// List the commits that touched the current file to compare with.
@@ -256,6 +283,10 @@ pub struct ErApp {
     confirm_remove: Option<usize>,
     /// The selected business rule, by index into the diagram's rules.
     rule: Option<usize>,
+    /// The part of the details panel that is shown for an entity.
+    details_tab: Tab,
+    /// The kind of business rule that the lists of rules show alone.
+    rule_kind: Option<Kind>,
     /// Set when a browser download of *Save as…* finished.
     saved: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -308,6 +339,8 @@ impl ErApp {
             milestone_editor: None,
             confirm_remove: None,
             rule: None,
+            details_tab: Tab::default(),
+            rule_kind: None,
             selected_edge: None,
             label_editor: None,
             er: er::ErEdit::default(),
@@ -1018,6 +1051,14 @@ impl ErApp {
                 self.mark_dirty(now);
                 return;
             }
+            Action::DetailsTab(tab) => {
+                self.details_tab = tab;
+                return;
+            }
+            Action::OnlyKind(kind) => {
+                self.rule_kind = kind;
+                return;
+            }
             Action::OpenPalette => {
                 self.palette = match self.palette {
                     Some(_) => None,
@@ -1394,6 +1435,14 @@ impl ErApp {
                     (Some(i), false) => (i + targets.len() - 1) % targets.len(),
                 };
                 self.apply(ctx, Action::Reveal(targets[next]), now);
+                // Land on a part that shows what the step is about: an issue, or a difference.
+                if let Some(scene) = self.scene.as_ref().filter(|s| !s.is_roadmap()) {
+                    let marks = tab_marks(scene, targets[next], &ctx.global_style().visuals);
+                    let marked = Tab::ALL.into_iter().find(|tab| marks[*tab as usize].is_some());
+                    if marks[self.details_tab as usize].is_none() && let Some(tab) = marked {
+                        self.details_tab = tab;
+                    }
+                }
             }
             Action::Mode(mode) => {
                 if mode != scene.mode {
@@ -1418,6 +1467,8 @@ impl ErApp {
             | Action::ShowAbout
             | Action::SelectMilestone(_)
             | Action::ToggleFocusOpen
+            | Action::DetailsTab(_)
+            | Action::OnlyKind(_)
             | Action::LoadRoadmapExample
             | Action::OpenGithub
             | Action::OpenPasted
@@ -2551,12 +2602,13 @@ impl ErApp {
             if let Some(scene) = &self.scene {
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.rule {
                     Some(r) if r < scene.rules.reach.len() => rule_view::selected_rule(ui, scene, r, actions),
-                    _ => rule_view::model_rules(ui, scene, actions),
+                    _ => rule_view::model_rules(ui, scene, self.rule_kind, actions),
                 });
             }
             return;
         };
         let er_edit = self.editable() && !scene.is_roadmap();
+        let tab = self.details_tab;
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| match sel {
@@ -2638,118 +2690,153 @@ impl ErApp {
                             actions.push(Action::Toggle(sel));
                         }
                     });
-                    ui.separator();
-                    ui.label(RichText::new(format!("Fields ({})", ent.attributes.len())).strong());
-                    let attr_diffs = scene.diff.as_ref().map(|d| &d.entities[e].attrs);
-                    let n_fields = ent.attributes.len();
-                    egui::Grid::new("fields")
-                        .striped(true)
-                        .num_columns(if er_edit { 4 } else { 3 })
-                        .show(ui, |ui| {
-                            for (i, a) in ent.attributes.iter().enumerate() {
-                                let ad = attr_diffs.map(|d| &d[i]);
-                                let st = ad.map_or(Status::Same, |d| d.status);
-                                ui.label(
-                                    RichText::new(diff::keys_text(a, ad))
-                                        .monospace()
-                                        .color(ui.visuals().warn_fg_color),
-                                );
-                                // After the name: the mark of a field that business rules name.
-                                let name = ui
-                                    .horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
-                                        let name = ui.label(status_text(ui, a.name.as_str(), st).monospace());
-                                        let rules = rule_ids(scene, e, i);
-                                        if !rules.is_empty() {
-                                            let violet = Palette::new(ui.visuals().dark_mode).rule;
-                                            ui.label(RichText::new(RULE_MARK).color(violet)).on_hover_text(format!("named by {rules}"));
-                                        }
-                                        name
-                                    })
-                                    .inner;
-                                if let Some(c) = &a.comment {
-                                    match ad
-                                        .and_then(|d| d.old.as_ref())
-                                        .and_then(|o| o.comment.as_ref())
-                                        .filter(|o| *o != c)
-                                    {
-                                        Some(old) => name.on_hover_text(format!("{old}\n→ {c}")),
-                                        None => name.on_hover_text(c),
-                                    };
-                                }
-                                ui.label(RichText::new(diff::type_text(a, ad)).monospace().weak());
-                                if er_edit {
-                                    ui.horizontal(|ui| {
-                                        if self.er.shared.contains(&(ent.id.clone(), i)) {
-                                            ui.label(RichText::new("—").weak()).on_hover_text(
-                                                "Written on one line with its block's braces; edit it in the file",
-                                            );
-                                            return;
-                                        }
-                                        // Disabled rather than hidden, so the buttons line up.
-                                        if ui.add_enabled(i > 0, egui::Button::new("↑").small()).on_hover_text("Move up").clicked() {
-                                            actions.push(Action::MoveField(e, i, true));
-                                        }
-                                        if ui.add_enabled(i + 1 < n_fields, egui::Button::new("↓").small()).on_hover_text("Move down").clicked() {
-                                            actions.push(Action::MoveField(e, i, false));
-                                        }
-                                        if ui.small_button("Aa").on_hover_text("Edit").clicked() {
-                                            actions.push(Action::EditField(e, Some(i)));
-                                        }
-                                        if ui.small_button("×").on_hover_text("Delete").clicked() {
-                                            actions.push(Action::DeleteField(e, i));
-                                        }
-                                    });
-                                }
-                                ui.end_row();
-                            }
-                        });
-                    if er_edit && ui.small_button("+ Add field").clicked() {
-                        actions.push(Action::EditField(e, None));
-                    }
-                    rule_view::lifecycles(ui, scene, e);
-                    rule_view::entity_rules(ui, scene, e, actions);
-                    ui.separator();
+                    // A model with business rules shows one part at a time, on tabs: rules are texts
+                    // to read, and there may be many. Without rules the panel is as it always was,
+                    // the fields and below them the relationships.
                     let rels: Vec<usize> = scene.diagram.relationships_of(e).collect();
-                    ui.label(RichText::new(format!("Relationships ({})", rels.len())).strong());
-                    for ri in rels {
-                        let r = &scene.diagram.relationships[ri];
-                        let (other, mine, theirs) = if r.a == e {
-                            (r.b, r.card_a, r.card_b)
-                        } else {
-                            (r.a, r.card_b, r.card_a)
-                        };
-                        let st = scene.rel_status(ri);
-                        ui.horizontal_wrapped(|ui| {
-                            if st.differs() {
-                                ui.label(status_text(ui, st.sign(), st).strong());
-                            }
-                            ui.label(
-                                RichText::new(format!("{} → {}", mine.short(), theirs.short()))
-                                    .monospace()
-                                    .weak(),
-                            );
-                            if ui
-                                .link(scene.diagram.entities[other].display_name())
-                                .clicked()
-                            {
-                                actions.push(Action::Reveal(other));
-                            }
-                            if !r.label.is_empty() {
-                                ui.label(RichText::new(&r.label).italics());
-                            }
-                            if er_edit {
-                                if ui.small_button("Aa").on_hover_text("Edit").clicked() {
-                                    actions.push(Action::EditEdgeLabel(ri));
-                                }
-                                if ui.small_button("×").on_hover_text("Delete").clicked() {
-                                    actions.push(Action::RemoveEdge(ri));
-                                }
-                            }
-                        });
+                    let rules = &scene.diagram.rules;
+                    let ruled = !(rules.rules.is_empty() && rules.lifecycles.is_empty());
+                    if ruled {
+                        let lifecycles = rules.lifecycles.iter().filter(|l| l.entity == ent.id).count();
+                        let counts = [ent.attributes.len(), scene.rules.of_entity[e].len() + lifecycles, rels.len()];
+                        if let Some(tab) = tab_bar(ui, tab, counts, tab_marks(scene, e, ui.visuals())) {
+                            actions.push(Action::DetailsTab(tab));
+                        }
                     }
-                    if er_edit {
-                        ui.label(RichText::new("Shift-drag from this entity to another to add a relationship.").weak().small());
+                    let shown = |part: Tab| !ruled || part == tab;
+                    if shown(Tab::Fields) {
+                        if ruled {
+                            ui.add_space(6.0);
+                        } else {
+                            ui.separator();
+                            ui.label(RichText::new(format!("Fields ({})", ent.attributes.len())).strong());
+                        }
+                        let attr_diffs = scene.diff.as_ref().map(|d| &d.entities[e].attrs);
+                        let n_fields = ent.attributes.len();
+                        egui::Grid::new("fields")
+                            .striped(true)
+                            .num_columns(if er_edit { 4 } else { 3 })
+                            .show(ui, |ui| {
+                                for (i, a) in ent.attributes.iter().enumerate() {
+                                    let ad = attr_diffs.map(|d| &d[i]);
+                                    let st = ad.map_or(Status::Same, |d| d.status);
+                                    ui.label(
+                                        RichText::new(diff::keys_text(a, ad))
+                                            .monospace()
+                                            .color(ui.visuals().warn_fg_color),
+                                    );
+                                    // After the name: the mark of a field that business rules name.
+                                    let name = ui
+                                        .horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            let name = ui.label(status_text(ui, a.name.as_str(), st).monospace());
+                                            let rules = rule_ids(scene, e, i);
+                                            if !rules.is_empty() {
+                                                // The rules are on a tab of their own: the mark leads there.
+                                                let violet = Palette::new(ui.visuals().dark_mode).rule;
+                                                let mark = egui::Label::new(RichText::new(RULE_MARK).color(violet)).selectable(false).sense(Sense::click());
+                                                let mark = ui.add(mark).on_hover_text(format!("named by {rules}\nclick: show the rules"));
+                                                if mark.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                                    actions.push(Action::DetailsTab(Tab::Rules));
+                                                }
+                                            }
+                                            name
+                                        })
+                                        .inner;
+                                    if let Some(c) = &a.comment {
+                                        match ad
+                                            .and_then(|d| d.old.as_ref())
+                                            .and_then(|o| o.comment.as_ref())
+                                            .filter(|o| *o != c)
+                                        {
+                                            Some(old) => name.on_hover_text(format!("{old}\n→ {c}")),
+                                            None => name.on_hover_text(c),
+                                        };
+                                    }
+                                    ui.label(RichText::new(diff::type_text(a, ad)).monospace().weak());
+                                    if er_edit {
+                                        ui.horizontal(|ui| {
+                                            if self.er.shared.contains(&(ent.id.clone(), i)) {
+                                                ui.label(RichText::new("—").weak()).on_hover_text(
+                                                    "Written on one line with its block's braces; edit it in the file",
+                                                );
+                                                return;
+                                            }
+                                            // Disabled rather than hidden, so the buttons line up.
+                                            if ui.add_enabled(i > 0, egui::Button::new("↑").small()).on_hover_text("Move up").clicked() {
+                                                actions.push(Action::MoveField(e, i, true));
+                                            }
+                                            if ui.add_enabled(i + 1 < n_fields, egui::Button::new("↓").small()).on_hover_text("Move down").clicked() {
+                                                actions.push(Action::MoveField(e, i, false));
+                                            }
+                                            if ui.small_button("Aa").on_hover_text("Edit").clicked() {
+                                                actions.push(Action::EditField(e, Some(i)));
+                                            }
+                                            if ui.small_button("×").on_hover_text("Delete").clicked() {
+                                                actions.push(Action::DeleteField(e, i));
+                                            }
+                                        });
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                        if er_edit && ui.small_button("+ Add field").clicked() {
+                            actions.push(Action::EditField(e, None));
+                        }
+                    }
+                    if ruled && tab == Tab::Rules {
+                        rule_view::lifecycles(ui, scene, e);
+                        rule_view::entity_rules(ui, scene, e, self.rule_kind, actions);
+                    }
+                    if shown(Tab::Relationships) {
+                        if ruled {
+                            ui.add_space(6.0);
+                        } else {
+                            ui.separator();
+                            ui.label(RichText::new(format!("Relationships ({})", rels.len())).strong());
+                        }
+                        for ri in rels {
+                            let r = &scene.diagram.relationships[ri];
+                            let (other, mine, theirs) = if r.a == e {
+                                (r.b, r.card_a, r.card_b)
+                            } else {
+                                (r.a, r.card_b, r.card_a)
+                            };
+                            let st = scene.rel_status(ri);
+                            ui.horizontal_wrapped(|ui| {
+                                if st.differs() {
+                                    ui.label(status_text(ui, st.sign(), st).strong());
+                                }
+                                ui.label(
+                                    RichText::new(format!("{} → {}", mine.short(), theirs.short()))
+                                        .monospace()
+                                        .weak(),
+                                );
+                                if ui
+                                    .link(scene.diagram.entities[other].display_name())
+                                    .clicked()
+                                {
+                                    actions.push(Action::Reveal(other));
+                                }
+                                if !r.label.is_empty() {
+                                    ui.label(RichText::new(&r.label).italics());
+                                }
+                                if er_edit {
+                                    if ui.small_button("Aa").on_hover_text("Edit").clicked() {
+                                        actions.push(Action::EditEdgeLabel(ri));
+                                    }
+                                    if ui.small_button("×").on_hover_text("Delete").clicked() {
+                                        actions.push(Action::RemoveEdge(ri));
+                                    }
+                                }
+                            });
+                        }
+                        if er_edit {
+                            ui.label(RichText::new("Shift-drag from this entity to another to add a relationship.").weak().small());
+                        }
+                    }
+                    // Deleting comes last: below the relationships, or, with tabs, below the fields.
+                    if er_edit && shown(Tab::Fields) {
                         ui.separator();
                         if ui.button("Delete entity…").clicked() {
                             actions.push(Action::DeleteEntity(e));
@@ -3059,8 +3146,12 @@ impl eframe::App for ErApp {
                     }
                     self.sidebar(ui, &mut actions);
                 });
-            egui::Panel::right("details")
-                .default_size(290.0)
+            // Rules are texts to read: a model that has some starts with a wider panel.
+            let rules = self.scene.as_ref().map(|s| &s.diagram.rules);
+            let ruled = rules.is_some_and(|r| !(r.rules.is_empty() && r.lifecycles.is_empty()));
+            let (id, width) = if ruled { ("details-rules", 340.0) } else { ("details", 290.0) };
+            egui::Panel::right(id)
+                .default_size(width)
                 .show(ui, |ui| self.details(ui, &mut actions));
         }
         // The canvas paints its own background; the welcome screen needs the panel's.
@@ -3460,19 +3551,98 @@ fn changes_list(
     }
 }
 
-/// A tag as a rounded button in its color: outlined, or filled when `on`.
-fn tag_chip(ui: &egui::Ui, t: usize, text: &str, on: bool) -> egui::Button<'static> {
-    let pal = Palette::new(ui.visuals().dark_mode);
-    let c = pal.tag(t);
+/// A rounded button in a color: outlined, or filled when `on`. Tags look like this, and so does
+/// what filters a list.
+fn chip(ui: &egui::Ui, c: Color32, text: RichText, on: bool) -> egui::Button<'static> {
     let (fill, fg) = if on {
-        (c, pal.tag_text_on_fill())
+        (c, Palette::new(ui.visuals().dark_mode).tag_text_on_fill())
     } else {
         (Color32::TRANSPARENT, c)
     };
-    egui::Button::new(RichText::new(text.to_owned()).color(fg).small())
+    egui::Button::new(text.color(fg))
         .fill(fill)
         .stroke(egui::Stroke::new(1.2, c))
         .corner_radius(8)
+}
+
+/// A tag as a chip in its color.
+fn tag_chip(ui: &egui::Ui, t: usize, text: &str, on: bool) -> egui::Button<'static> {
+    let c = Palette::new(ui.visuals().dark_mode).tag(t);
+    chip(ui, c, RichText::new(text.to_owned()).small(), on)
+}
+
+/// The tabs of the details panel of an entity, each with how many it holds. A dot in the color of
+/// `marks` says that a part wants a look: it differs (in a comparison), or its rules have an
+/// issue. Returns the tab that was clicked.
+fn tab_bar(ui: &mut egui::Ui, shown: Tab, counts: [usize; 3], marks: [Option<Color32>; 3]) -> Option<Tab> {
+    use egui::text::{LayoutJob, TextFormat};
+    let mut clicked = None;
+    ui.add_space(10.0);
+    let row = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 18.0;
+        let size = egui::TextStyle::Body.resolve(ui.style()).size + 1.0;
+        for tab in Tab::ALL {
+            let on = tab == shown;
+            let color = if on { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
+            let mut job = LayoutJob::default();
+            job.append(tab.title(), 0.0, TextFormat { font_id: egui::FontId::proportional(size), color, ..Default::default() });
+            // With a space of its own: the label then reads "Rules 8", not "Rules8".
+            let count = TextFormat { font_id: egui::FontId::proportional(size - 2.0), color: ui.visuals().weak_text_color(), ..Default::default() };
+            job.append(&format!(" {}", counts[tab as usize]), 2.0, count);
+            let resp = ui.add(egui::Label::new(job).selectable(false).sense(Sense::click()));
+            if let Some(mark) = marks[tab as usize] {
+                ui.painter().circle_filled(resp.rect.right_top() + vec2(5.0, 3.0), 2.5, mark);
+            }
+            if on {
+                let under = egui::Stroke::new(2.0, ui.visuals().hyperlink_color);
+                ui.painter().hline(resp.rect.x_range(), resp.rect.bottom() + 5.0, under);
+            }
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                clicked = Some(tab);
+            }
+        }
+    });
+    let line = ui.visuals().widgets.noninteractive.bg_stroke;
+    ui.painter().hline(ui.max_rect().x_range(), row.response.rect.bottom() + 6.0, line);
+    ui.add_space(6.0);
+    clicked
+}
+
+/// What the tabs of entity `e` are marked with: the color of a change where a part differs (in a
+/// comparison), and for the rules the color of their worst issue, which outweighs a difference.
+fn tab_marks(scene: &Scene, e: usize, visuals: &egui::Visuals) -> [Option<Color32>; 3] {
+    use crate::rules::Severity;
+    let pal = Palette::new(visuals.dark_mode);
+    let id = scene.diagram.entities[e].id.as_str();
+    let rules = &scene.diagram.rules;
+    let reaching = &scene.rules.of_entity[e];
+    let mut marks = [None; 3];
+    if let Some(d) = &scene.diff {
+        let lifecycle = |l: usize| rules.lifecycles[l].entity == id && d.lifecycles[l].status.differs();
+        let differs = [
+            d.entities[e].attrs.iter().any(|a| a.status.differs()),
+            reaching.iter().any(|(r, _)| d.rules[*r].status.differs()) || (0..d.lifecycles.len()).any(lifecycle),
+            scene.diagram.relationships_of(e).any(|ri| scene.rel_status(ri).differs()),
+        ];
+        marks = differs.map(|differs| differs.then_some(pal.changed));
+    }
+    let about = |f: &&crate::rules::Finding| {
+        let rule = f.rule.as_deref();
+        f.entity.as_deref() == Some(id) || reaching.iter().any(|(r, _)| rule == Some(rules.rules[*r].id.as_str()))
+    };
+    let worst = scene.findings.iter().filter(about).map(|f| f.code.severity()).min_by_key(|s| match s {
+        Severity::Error => 0,
+        Severity::Warning => 1,
+        Severity::Note => 2,
+    });
+    if let Some(worst) = worst {
+        marks[Tab::Rules as usize] = Some(match worst {
+            Severity::Error => pal.removed,
+            Severity::Warning => pal.changed,
+            Severity::Note => visuals.weak_text_color(),
+        });
+    }
+    marks
 }
 
 fn entity_row(
@@ -4013,7 +4183,8 @@ mod screenshots {
             .apply(&ctx, Action::Center(NodeRef::Entity(order)), 0.0);
         shot(&mut h, "navigator");
 
-        // Business rules: PAYMENT with its lifecycle, the rules that reach it, the fields they name.
+        // Business rules: PAYMENT with its lifecycle and the rules that reach it, one of them open;
+        // on the canvas, the fields they name.
         let _ = std::fs::remove_file(crate::persist::sidecar_path(&file));
         let mut h = Harness::builder()
             .with_size(size)
@@ -4025,6 +4196,10 @@ mod screenshots {
         h.state_mut().apply(&ctx, Action::Reveal(payment), 0.0);
         h.state_mut()
             .apply(&ctx, Action::Toggle(NodeRef::Entity(payment)), 0.0);
+        h.state_mut().apply(&ctx, Action::DetailsTab(Tab::Rules), 0.0);
+        let scene = h.state().scene.as_ref().unwrap();
+        let open = scene.diagram.rules.rules.iter().position(|r| r.id == "payment_covers_order").unwrap();
+        rule_view::set_open(&ctx, scene, open, true);
         shot(&mut h, "rules");
 
         // Diff: the first change (ORDER) with its fields.
@@ -5176,6 +5351,29 @@ mod screenshots {
         h.query_all_by_label(text).count()
     }
 
+    /// A click with the mouse on what says `text`. Of several, the one furthest to the right:
+    /// the one in the details panel.
+    fn click(h: &mut Harness<'static, ErApp>, text: &str) {
+        use egui_kittest::kittest::Queryable as _;
+        let at = h.query_all_by_label(text).map(|n| n.rect().center()).max_by(|a, b| a.x.total_cmp(&b.x));
+        let at = at.unwrap_or_else(|| panic!("nothing says {text}"));
+        h.hover_at(at);
+        h.run_steps(1);
+        h.drag_at(at);
+        h.run_steps(1);
+        h.drop_at(at);
+        // Long enough for a row to open or close.
+        h.run_steps(20);
+    }
+
+    /// Opens or closes the row of the rule with this id, as a click on it does.
+    fn open_rule(h: &mut Harness<'static, ErApp>, id: &str, open: bool) {
+        let scene = h.state().scene.as_ref().unwrap();
+        let r = scene.diagram.rules.rules.iter().position(|r| r.id == id).unwrap_or_else(|| panic!("no rule {id}"));
+        rule_view::set_open(&h.ctx, scene, r, open);
+        h.run_steps(20);
+    }
+
     #[test]
     fn rules_reach_the_scene_and_the_details_panel_shows_them() {
         let mut h = headless(Some(Source::View(text("m.mmd", RULES))));
@@ -5187,18 +5385,119 @@ mod screenshots {
         assert_eq!(scene.rules.of_entity[a].len(), 2);
         assert!(scene.rules.of_entity[b].is_empty());
         assert!(h.state().status.ends_with("· 3 rules"), "{}", h.state().status);
-        // Nothing selected: the rules about the whole model.
-        assert_eq!((shown(&h, "all_ids"), shown(&h, "name_set")), (1, 0));
+        // Every rule is in the list on the left, by its id. With nothing selected, the details
+        // panel lists the rules about the whole model as well.
+        assert_eq!((shown(&h, "all_ids"), shown(&h, "name_set"), shown(&h, "Rules about the whole model")), (2, 1, 1));
+        // An entity: its rules are on a tab of their own, by how they reach it. A rule is a row
+        // that says its kind and begins its statement.
         h.state_mut().selected = Some(NodeRef::Entity(a));
+        h.state_mut().details_tab = Tab::Rules;
         h.run_steps(2);
-        assert_eq!((shown(&h, "all_ids"), shown(&h, "name_set"), shown(&h, "core_kept")), (0, 1, 1));
-        assert_eq!(shown(&h, "why: Lists show it."), 1);
-        assert_eq!((shown(&h, "Lifecycle of name"), shown(&h, "draft → dropped, final (when reviewed)")), (1, 1));
-        // The field a rule names carries the mark, in the list of fields.
+        assert_eq!((shown(&h, "all_ids"), shown(&h, "name_set"), shown(&h, "core_kept")), (1, 2, 2));
+        assert_eq!((shown(&h, "ON THIS ENTITY"), shown(&h, "VIA A TAG"), shown(&h, "#draft")), (1, 1, 1));
+        assert_eq!((shown(&h, "invariant"), shown(&h, "transition")), (2, 2), "in the list on the left, and on the row");
+        assert_eq!((shown(&h, "Every A has a name."), shown(&h, "Lists show it.")), (1, 0), "closed: the statement, not the details");
+        // Open, the row is the rule in full: a detail is a word and, beside it, its text.
+        open_rule(&mut h, "name_set", true);
+        for text in ["Every A has a name.", "on", "A.name", "why", "Lists show it.", "accepts", "name \"x\""] {
+            assert_eq!(shown(&h, text), 1, "{text}");
+        }
+        // The lifecycle of a field: the state it starts in, what can follow what, and why.
+        for (text, n) in [("Lifecycle of name", 1), ("starts as", 1), ("draft", 2), ("dropped", 1), ("final", 1), ("final: when reviewed", 1)] {
+            assert_eq!(shown(&h, text), n, "{text}");
+        }
+        // The field a rule names carries the mark, in the list of fields. The mark leads to the rules.
+        h.state_mut().details_tab = Tab::Fields;
+        h.run_steps(2);
         assert_eq!((shown(&h, RULE_MARK), rule_ids(h.state().scene.as_ref().unwrap(), a, 1)), (1, "name_set".to_owned()));
+        assert_eq!(shown(&h, "Lifecycle of name"), 0);
+        click(&mut h, RULE_MARK);
+        assert_eq!((h.state().details_tab, shown(&h, "Lifecycle of name")), (Tab::Rules, 1));
         h.state_mut().selected = Some(NodeRef::Entity(b));
         h.run_steps(2);
-        assert_eq!((shown(&h, "name_set"), shown(&h, RULE_MARK)), (0, 0), "B has no rules");
+        assert_eq!((shown(&h, "name_set"), shown(&h, "No business rule is about this entity.")), (1, 1), "B has no rules");
+    }
+
+    #[test]
+    fn a_click_on_the_row_of_a_rule_opens_and_closes_it() {
+        let mut h = headless(Some(Source::View(text("m.mmd", RULES))));
+        h.run_steps(2);
+        h.state_mut().selected = Some(NodeRef::Entity(idx(&h, "A")));
+        h.state_mut().details_tab = Tab::Rules;
+        h.run_steps(2);
+        for open in [1, 0] {
+            click(&mut h, "name_set");
+            assert_eq!(shown(&h, "Lists show it."), open);
+        }
+        // The links above the list open and close every row.
+        click(&mut h, "open all");
+        assert_eq!((shown(&h, "Lists show it."), shown(&h, "#core")), (1, 1));
+        click(&mut h, "close all");
+        assert_eq!((shown(&h, "Lists show it."), shown(&h, "#core")), (0, 0));
+    }
+
+    #[test]
+    fn the_details_of_an_entity_are_on_tabs() {
+        let mut h = headless(Some(Source::View(text("m.mmd", RULES))));
+        h.run_steps(2);
+        h.state_mut().selected = Some(NodeRef::Entity(idx(&h, "A")));
+        h.run_steps(2);
+        // A tab says how many it holds; the lifecycle of a field counts as a rule.
+        for tab in ["Fields 2", "Rules 3", "Relationships 1"] {
+            assert_eq!(shown(&h, tab), 1, "{tab}");
+        }
+        // The fields come first. One part is shown at a time.
+        let parts = |h: &Harness<'static, ErApp>| (h.state().details_tab, shown(h, RULE_MARK), shown(h, "Lifecycle of name"), shown(h, "B"));
+        assert_eq!(parts(&h), (Tab::Fields, 1, 0, 1));
+        click(&mut h, "Rules 3");
+        assert_eq!(parts(&h), (Tab::Rules, 0, 1, 1));
+        click(&mut h, "Relationships 1");
+        assert_eq!(parts(&h), (Tab::Relationships, 0, 0, 2), "B is in the tree on the left, and the other end of a relationship");
+        // The part stays when another entity is selected.
+        h.state_mut().selected = Some(NodeRef::Entity(idx(&h, "B")));
+        h.run_steps(2);
+        assert_eq!((h.state().details_tab, shown(&h, "Relationships 1"), shown(&h, "A")), (Tab::Relationships, 1, 2));
+        // A model without business rules has nothing to give a tab to: its panel is as it always
+        // was, the fields and below them the relationships, whatever tab was shown last.
+        let mut h = headless(Some(Source::View(text("m.mmd", ER))));
+        h.state_mut().details_tab = Tab::Rules;
+        h.run_steps(2);
+        h.state_mut().selected = Some(NodeRef::Entity(idx(&h, "A")));
+        h.run_steps(2);
+        for (text, n) in [("Fields (2)", 1), ("Relationships (1)", 1), ("Fields 2", 0), ("Rules 0", 0), ("B", 2)] {
+            assert_eq!(shown(&h, text), n, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_chip_shows_one_kind_of_rule_alone() {
+        let mut h = headless(Some(Source::View(text("m.mmd", RULES))));
+        h.run_steps(2);
+        h.state_mut().selected = Some(NodeRef::Entity(idx(&h, "A")));
+        h.state_mut().details_tab = Tab::Rules;
+        h.run_steps(2);
+        // A chip per kind that is there, and one for all of them.
+        for chip in ["all  2", "invariant  1", "transition  1"] {
+            assert_eq!(shown(&h, chip), 1, "{chip}");
+        }
+        let listed = |h: &Harness<'static, ErApp>| (h.state().rule_kind, shown(h, "name_set"), shown(h, "core_kept"));
+        assert_eq!(listed(&h), (None, 2, 2), "in the list on the left, and in the panel");
+        click(&mut h, "transition  1");
+        assert_eq!((listed(&h), shown(&h, "1 of 2")), ((Some(Kind::Transition), 1, 2), 1));
+        // The same chip again shows every kind, and so does the chip for all.
+        click(&mut h, "transition  1");
+        assert_eq!(listed(&h), (None, 2, 2));
+        click(&mut h, "invariant  1");
+        click(&mut h, "all  2");
+        assert_eq!(listed(&h), (None, 2, 2));
+        // The choice is kept from entity to entity; a kind that nothing here is of hides nothing.
+        h.state_mut().rule_kind = Some(Kind::Decision);
+        h.run_steps(2);
+        assert_eq!((shown(&h, "name_set"), shown(&h, "core_kept"), shown(&h, "all  2")), (2, 2, 1));
+        // One kind only: nothing to choose from.
+        h.state_mut().selected = None;
+        h.run_steps(2);
+        assert_eq!((shown(&h, "Rules about the whole model"), shown(&h, "all  1")), (1, 0));
     }
 
     #[test]
@@ -5209,7 +5508,10 @@ mod screenshots {
         let a = idx(&h, "A");
         assert!(h.state().scene.as_ref().unwrap().findings.is_empty());
         h.state_mut().selected = Some(NodeRef::Entity(a));
+        h.state_mut().details_tab = Tab::Rules;
         h.run_steps(2);
+        assert_eq!((shown(&h, "tier_of"), shown(&h, "<10")), (2, 0), "the table is in the open row");
+        open_rule(&mut h, "tier_of", true);
         assert_eq!((shown(&h, "<10"), shown(&h, "low"), shown(&h, "otherwise"), shown(&h, "high")), (1, 1, 1, 1));
     }
 
@@ -5238,6 +5540,11 @@ mod screenshots {
         }
         h.run_steps(2);
         assert_eq!((shown(&h, "Issues (2)  —  N / Shift+N"), shown(&h, "Rules (4)")), (1, 1));
+        // A step lands on the rules of the entity, and the rule with the issue is open: its row
+        // says what is wrong without a click.
+        let f = &h.state().scene.as_ref().unwrap().findings[1];
+        let wrong = format!("{}: {}", f.code.name(), f.message);
+        assert_eq!((h.state().details_tab, f.rule.as_deref(), shown(&h, &wrong)), (Tab::Rules, Some("bee_rule"), 1));
         let titles: Vec<String> = h.state().palette_items().into_iter().map(|i| i.title).collect();
         assert!(titles.iter().any(|t| t == "Next issue") && !titles.iter().any(|t| t == "Clear rule highlight"));
     }
@@ -5254,7 +5561,8 @@ mod screenshots {
         h.state_mut().apply(&ctx, Action::SelectRule(Some(core)), 0.0);
         assert_eq!((h.state().rule, h.state().selected), (Some(core), None));
         h.run_steps(2);
-        assert_eq!((shown(&h, "Selected rule"), shown(&h, "Reaches (1)")), (1, 1));
+        // The rule in full, and the one entity that carries the tag it is about.
+        assert_eq!((shown(&h, "Selected rule"), shown(&h, "Reaches"), shown(&h, "A core entity is never deleted."), shown(&h, "#core")), (1, 1, 1, 1));
         assert!(h.state().palette_items().iter().any(|i| i.title == "Clear rule highlight"));
         // The file gains a rule above it: the selection follows the id.
         let text = std::fs::read_to_string(&p).unwrap().replace("    %% rule name_set invariant", "    %% rule zero_rule definition: A new first rule.\n    %% rule name_set invariant");
@@ -5315,6 +5623,8 @@ mod screenshots {
         assert_eq!(h.state().selected, Some(NodeRef::Entity(a)), "B is the same");
         assert_eq!(h.state().scene.as_ref().unwrap().entity_status(b), Status::Same);
         h.run_steps(2);
+        // The step lands on the part that differs, the rules; and a rule that differs is open.
+        assert_eq!(h.state().details_tab, Tab::Rules);
         for line in ["rule changed: name_set (statement)", "~ name_set", "changed: statement", "was: Every A has a name.", "~ Lifecycle of name", "changed: +draft → gone, −draft → dropped"] {
             assert_eq!(shown(&h, line), 1, "{line}");
         }
@@ -5322,7 +5632,7 @@ mod screenshots {
         let core = h.state().scene.as_ref().unwrap().diagram.rules.rules.iter().position(|r| r.id == "core_kept").unwrap();
         h.state_mut().apply(&ctx, Action::SelectRule(Some(core)), 0.0);
         h.run_steps(2);
-        assert_eq!((shown(&h, "Selected rule"), shown(&h, "changed: targets"), shown(&h, "Reaches (0)")), (1, 1, 1));
+        assert_eq!((shown(&h, "Selected rule"), shown(&h, "changed: targets"), shown(&h, "Reaches")), (1, 1, 1));
         // The same file on both sides: nothing differs, rules included.
         let mut h = headless(Some(Source::Diff { old: text("old.mmd", RULES), new: text("new.mmd", RULES) }));
         h.run_steps(2);
@@ -5335,10 +5645,14 @@ mod screenshots {
     fn render_rules() {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/screenshots/rules");
         std::fs::create_dir_all(&dir).unwrap();
-        let mut h = Harness::builder()
-            .with_size(vec2(1480.0, 920.0))
-            .wgpu()
-            .build_eframe(|cc| ErApp::new(cc, Some(Source::View(Side::example()))));
+        let example = |theme: egui::Theme| {
+            Harness::builder()
+                .with_size(vec2(1480.0, 920.0))
+                .with_theme(theme)
+                .wgpu()
+                .build_eframe(|cc| ErApp::new(cc, Some(Source::View(Side::example()))))
+        };
+        let mut h = example(egui::Theme::Dark);
         let shot = |h: &mut Harness<'_, ErApp>, name: &str| {
             h.run_steps(90);
             h.render().unwrap().save(dir.join(format!("{name}.png"))).unwrap();
@@ -5348,19 +5662,72 @@ mod screenshots {
         let rule = |h: &Harness<'_, ErApp>, id: &str| {
             h.state().scene.as_ref().unwrap().diagram.rules.rules.iter().position(|r| r.id == id).unwrap()
         };
-        shot(&mut h, "1-overview");
+        let open = |h: &Harness<'_, ErApp>, id: &str| rule_view::set_open(&h.ctx, h.state().scene.as_ref().unwrap(), rule(h, id), true);
+        shot(&mut h, "01-overview");
+        // An entity with many rules: its fields, then its rules as closed rows, then two open.
         let payment = entity(&h, "PAYMENT");
         h.state_mut().apply(&ctx, Action::Reveal(payment), 0.0);
         h.state_mut().apply(&ctx, Action::Toggle(NodeRef::Entity(payment)), 0.0);
-        shot(&mut h, "2-payment-rules-and-lifecycle");
+        shot(&mut h, "02-fields");
+        h.state_mut().apply(&ctx, Action::DetailsTab(Tab::Rules), 0.0);
+        shot(&mut h, "03-rules-closed");
+        open(&h, "payment_covers_order");
+        shot(&mut h, "04-rules-one-open");
+        h.state_mut().apply(&ctx, Action::OnlyKind(Some(Kind::Reaction)), 0.0);
+        open(&h, "payment_failed_notice");
+        shot(&mut h, "05-one-kind-alone");
+        h.state_mut().apply(&ctx, Action::OnlyKind(None), 0.0);
+        h.state_mut().apply(&ctx, Action::DetailsTab(Tab::Relationships), 0.0);
+        shot(&mut h, "06-relationships");
+        h.state_mut().apply(&ctx, Action::DetailsTab(Tab::Rules), 0.0);
+        // The panel dragged wide: the rows show more of a statement, the details keep their column.
+        // The edge of the panel is grabbed just inside it: on the line, the canvas takes the drag.
+        let edge = h.state().canvas.right_center() + vec2(2.0, 0.0);
+        h.hover_at(edge);
+        h.run_steps(2);
+        h.drag_at(edge);
+        h.run_steps(2);
+        h.hover_at(edge - vec2(220.0, 0.0));
+        h.run_steps(2);
+        h.drop_at(edge - vec2(220.0, 0.0));
+        h.run_steps(2);
+        assert!(h.state().canvas.right() < edge.x - 200.0, "the panel is wider now");
+        shot(&mut h, "07-wide-panel");
         let account = entity(&h, "LOYALTY_ACCOUNT");
         h.state_mut().apply(&ctx, Action::Reveal(account), 0.0);
-        shot(&mut h, "3-decision-table");
+        open(&h, "loyalty_tier");
+        shot(&mut h, "08-decision-table-wide");
         let r = rule(&h, "append_only");
         h.state_mut().apply(&ctx, Action::SelectRule(Some(r)), 0.0);
-        shot(&mut h, "4-rule-selected");
+        shot(&mut h, "09-rule-selected");
         h.state_mut().apply(&ctx, Action::FocusRule(r), 0.0);
-        shot(&mut h, "5-rule-focused");
+        shot(&mut h, "10-rule-focused");
+
+        // The light theme.
+        let mut h = example(egui::Theme::Light);
+        h.run_steps(30);
+        let payment = entity(&h, "PAYMENT");
+        h.state_mut().apply(&ctx, Action::Reveal(payment), 0.0);
+        h.state_mut().apply(&ctx, Action::DetailsTab(Tab::Rules), 0.0);
+        open(&h, "payment_covers_order");
+        shot(&mut h, "11-light");
+        let account = entity(&h, "LOYALTY_ACCOUNT");
+        h.state_mut().apply(&ctx, Action::Reveal(account), 0.0);
+        open(&h, "loyalty_tier");
+        shot(&mut h, "12-light-decision-table");
+
+        // An issue: the row of the rule is open and says what is wrong; its tab is marked.
+        let broken = crate::source::EXAMPLE.replace("on PAYMENT.method_id:", "on PAYMENT.method:");
+        let mut h = Harness::builder()
+            .with_size(vec2(1480.0, 920.0))
+            .wgpu()
+            .build_eframe(|cc| ErApp::new(cc, Some(Source::View(text("broken.mmd", &broken)))));
+        h.run_steps(30);
+        h.state_mut().apply(&ctx, Action::NextChange(true), 0.0);
+        assert_eq!((h.state().selected, h.state().details_tab), (Some(NodeRef::Entity(entity(&h, "PAYMENT"))), Tab::Rules));
+        shot(&mut h, "13-issue");
+        h.state_mut().apply(&ctx, Action::DetailsTab(Tab::Fields), 0.0);
+        shot(&mut h, "14-issue-marked-on-its-tab");
 
         // Diff mode: a changed statement, a changed table (which opens a gap), a lifecycle that
         // lost a transition, a removed rule.
@@ -5374,15 +5741,14 @@ mod screenshots {
             .wgpu()
             .build_eframe(|cc| ErApp::new(cc, Some(Source::Diff { old: Side::example(), new: text("new.mmd", &new) })));
         h.run_steps(30);
-        let ctx = h.ctx.clone();
         // PAYMENT, REFUND, LOYALTY_ACCOUNT and CATEGORY are named by what differs; the issue is the gap.
         assert_eq!(h.state().status, "commerce.mmd → new.mmd · entities ~4 · rules −1 ~2 · lifecycles ~1 · 1 issue");
-        let payment = entity(&h, "PAYMENT");
-        h.state_mut().apply(&ctx, Action::Reveal(payment), 0.0);
-        shot(&mut h, "6-diff-payment");
-        let account = entity(&h, "LOYALTY_ACCOUNT");
-        h.state_mut().apply(&ctx, Action::Reveal(account), 0.0);
-        shot(&mut h, "7-diff-decision");
+        // N steps to what differs, and lands on the part that does: the rules.
+        for name in ["15-diff-first", "16-diff-second", "17-diff-third", "18-diff-fourth"] {
+            h.state_mut().apply(&ctx, Action::NextChange(true), 0.0);
+            assert_eq!(h.state().details_tab, Tab::Rules);
+            shot(&mut h, name);
+        }
     }
 
     #[test]

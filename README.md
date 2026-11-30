@@ -138,7 +138,7 @@ The **Grouping** menu switches between *from file*, *by name prefix* (`billing_i
 
 ## Business rules
 
-![Business rules: PAYMENT with its lifecycle and the rules that reach it; the left panel lists every rule, chips count the rules of each entity](docs/screenshots/rules.png)
+![Business rules: PAYMENT with its lifecycle and the rules that reach it, one of them open; the left panel lists every rule, chips count the rules of each entity](docs/screenshots/rules.png)
 
 Rules live in the same file, next to the model they are about, again in comment lines:
 
@@ -171,16 +171,25 @@ erDiagram
   sentence; a backticked `ENTITY.field` in it is a mention and is checked like a target.
 - `why`, `accepts`, `rejects` and `example` lines add the reason and concrete cases. `case` lines
   form the table of a `decision`; `lifecycle` lines say which status may follow which.
-- The left panel lists the rules. Clicking one outlines everything it reaches on the canvas, a
-  double-click opens exactly the groups holding it. The details panel lists the rules that reach
-  the selected entity (filed on it, mentioning it, through a tag or through its group), its
-  lifecycles and decision tables; with nothing selected, the rules about the whole model. On the
-  canvas a `§3` chip counts the rules of an entity and a `§` marks each field a rule names. Search
-  and the command palette find rules by id, kind, statement and tag.
+- The left panel lists the rules, each with a dot in the color of its kind. Clicking one outlines
+  everything it reaches on the canvas and shows it in full in the details panel, a double-click
+  opens exactly the groups holding it. With nothing selected, the details panel lists the rules
+  about the whole model.
+- In a model with rules, the details panel of an entity has three tabs: *Fields*, *Rules* and
+  *Relationships*. *Rules* lists the rules that reach the entity (filed on it, mentioning it,
+  through a tag or through its group) as rows that open. Closed, a row is the id, the kind and the beginning of the statement,
+  so that many rules can be looked over. A click opens it: the statement, what it is on, why, the
+  cases it accepts and rejects, or the table of a decision. *open all* and *close all* do that for
+  the whole list, and a chip per kind shows that kind alone. A lifecycle is drawn above the rules:
+  per state, the states that may follow it.
+- On the canvas a `§3` chip counts the rules of an entity and a `§` marks each field a rule names
+  (in the list of fields, a click on the mark leads to the rules). Search and the command palette
+  find rules by id, kind, statement and tag.
 - Rules are checked against the model on every load: an unknown entity, field, tag or option, a
   state that cannot be reached, cases that overlap or leave a gap, a line that cannot be read. The
-  left panel lists the issues, **N** / **Shift+N** step through them, and the status bar counts
-  them.
+  left panel lists the issues and the status bar counts them. **N** / **Shift+N** step through
+  them: to the entity, on its *Rules* tab, where the rule with the issue is open and says what is
+  wrong. A dot on the tab says so from the other tabs.
 - Renaming an entity or a field in the app rewrites the rule lines that name it. Deleting one
   leaves its rules in the file, where they are reported until they are changed. Rules themselves are
   written in the file, not in the app.
@@ -217,7 +226,9 @@ PowerShell, which re-encodes what a program prints.
 Shows what changed between two versions of a diagram, on one merged canvas. Added entities,
 fields and relationships are green, removed ones red (faded, struck through), changed ones amber.
 A changed field shows `old → new` inline, and collapsed groups carry a `+2 −1 ~3` badge. The
-left panel lists every change; **N** / **Shift+N** jump to the next / previous one.
+left panel lists every change; **N** / **Shift+N** jump to the next / previous one. Where the
+details panel has tabs (a model with [business rules](#business-rules)), a dot marks each tab in
+which the selected entity differs, and a step lands on one of them.
 
 ```sh
 ernuance diff old.mmd new.mmd              # two files
@@ -320,6 +331,8 @@ the lines an edit is about are rewritten, and ⌘Z / ⌘⇧Z undo and redo.
 - **Relationships:** **Shift**-drag from one entity to another adds one and opens its editor
   (cardinality of each end, dashed, label). Click an edge to select it, double-click (or *Aa* in the
   details panel) to edit, **Delete** to remove it.
+- In a model with business rules the details panel has tabs: the fields and *Delete entity…* are on
+  *Fields*, the relationships on *Relationships*.
 
 ## Navigation
 
