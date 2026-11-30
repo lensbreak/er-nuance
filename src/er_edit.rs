@@ -931,6 +931,31 @@ mod tests {
     }
 
     #[test]
+    fn what_the_app_inserts_never_comes_between_a_rule_and_its_details() {
+        // Rules stand wherever the app puts a new line: after the first line, after the last
+        // describe line, after the last relationship, inside a block, at the end.
+        let t = "erDiagram\n  %% rule top_rule invariant on A: Stands first.\n  %% rule top_rule why: Because.\n  %% describe A: The first.\n  %% rule mid_rule invariant on A: After the descriptions.\n  %% rule mid_rule why: Because.\n  A ||--o{ B : x\n  %% rule rel_rule invariant on B: After the relationships.\n  %% rule rel_rule why: Because.\n  A {\n    int id\n  }\n  %% rule end_rule invariant on A.id: Stands last.\n  %% rule end_rule accepts: 1\n";
+        assert_eq!(codes(t), [] as [&str; 0]);
+        let details = |text: &str| -> usize { parse(text).rules.rules.iter().map(|r| r.why.len() + r.examples.len()).sum() };
+        assert_eq!(details(t), 4);
+        let edits = [
+            ("a relationship next to the others", add_relationship(t, "B", "A", &spec(ExactlyOne, ZeroOrMany, true, "y"))),
+            ("a relationship of an entity that has none", add_relationship(t, "C", "A", &spec(ExactlyOne, ZeroOrMany, true, "z"))),
+            ("an entity", add_entity(t, "C")),
+            ("a first description", set_description(t, "B", &["second".to_owned()], "The second.\nIn two lines.")),
+            ("a longer description", set_description(t, "A", &[], "The first.\nIn two lines.")),
+            ("a field", add_field(t, "A", &field("text", "name", &[], None))),
+            ("a relationship taken away", remove_relationship(t, 0, "A", "B")),
+        ];
+        for (what, change) in edits {
+            let out = run(t, change);
+            assert_ne!(out, t, "{what}");
+            assert_eq!(codes(&out), [] as [&str; 0], "{what}: {out}");
+            assert_eq!(details(&out), 4, "{what}: every detail is still with its rule: {out}");
+        }
+    }
+
+    #[test]
     fn renaming_survives_an_unterminated_block() {
         let t = "erDiagram\n  A ||--o{ B : x\n  A {\n    int id\n";
         let out = run(t, rename_entity(t, "A", "Z"));

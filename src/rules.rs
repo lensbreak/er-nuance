@@ -1628,6 +1628,15 @@ mod tests {
                 let _ = check(&d);
             }
         }
+        // The same for the example, as it is while someone types one of its rule lines.
+        let example = include_str!("../examples/commerce.mmd");
+        let all: Vec<&str> = example.lines().collect();
+        for (n, line) in all.iter().enumerate().filter(|(_, l)| l.contains("%% rule ") || l.contains("%% lifecycle ")) {
+            for (end, _) in line.char_indices().filter(|(i, _)| *i > line.find("%%").unwrap_or(0)) {
+                let typed = [&all[..n], &[&line[..end]], &all[n + 1..]].concat().join("\n");
+                let _ = check(&parse(&typed));
+            }
+        }
     }
 
     #[test]
