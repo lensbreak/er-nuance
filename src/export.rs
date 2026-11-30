@@ -1130,4 +1130,34 @@ mod tests {
             let _ = crate::er_edit::remove_entity(&text, "REFUND");
         }
     }
+
+    #[test]
+    fn the_readme_shows_what_these_commands_print_for_the_example() {
+        // "Business rules by example" says that its outputs are what the commands print.
+        use crate::source::{EXAMPLE, readme};
+        // All of what `check` says about the five slips.
+        let slips = parse_any(&readme::with_slips());
+        let report = Report::new("schema.mmd", &slips);
+        let shown: String = readme::printed("ernuance check schema.mmd").iter().map(|l| format!("{l}\n")).collect();
+        assert_eq!(shown, report.text());
+        assert_eq!((report.errors(), report.warnings()), (3, 3));
+        // Parts of the longer ones.
+        let d = parse_any(EXAMPLE);
+        let payment = Selection { names: vec!["PAYMENT".into()], ..Default::default() };
+        readme::assert_shown(&context("schema.mmd", &d, &payment).unwrap(), &readme::printed("ernuance context schema.mmd PAYMENT"));
+        readme::assert_shown(&rulebook("schema.mmd", &d), &readme::printed("ernuance export schema.mmd --format md"));
+        // The one rule of the JSON export, which the README sets more tightly: the same values.
+        let model: serde_json::Value = serde_json::from_str(&model_json("schema.mmd", &d)).unwrap();
+        let rule = model["rules"].as_array().unwrap().iter().find(|r| r["id"] == "refund_cap").unwrap();
+        let shown: serde_json::Value = serde_json::from_str(&readme::block_after("how. One rule of it, set more tightly here than it is printed:")).unwrap();
+        assert_eq!(*rule, shown);
+        // The parts of the export that the README names (a JSON object is read back in the order
+        // of the alphabet).
+        let parts: Vec<&str> = model.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(parts, ["entities", "file", "findings", "groups", "lifecycles", "relationships", "rules", "version"]);
+        let named = "(`version`, `file`, `entities`,
+`relationships`, `groups`, `rules`, `lifecycles`, `findings`)";
+        assert!(include_str!("../README.md").contains(named));
+    }
+
 }

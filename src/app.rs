@@ -4221,6 +4221,38 @@ mod screenshots {
         h.key_press(Key::F);
         shot(&mut h, "diff");
 
+        // "Business rules by example": the example with its five slips, at the issue of PAYMENT.
+        let slips = text("schema.mmd", &crate::source::readme::with_slips());
+        let mut h = Harness::builder()
+            .with_size(size)
+            .wgpu()
+            .build_eframe(|cc| ErApp::new(cc, Some(Source::View(slips.clone()))));
+        h.run_steps(30);
+        let payment = entity(&h, "PAYMENT");
+        for _ in 0..4 {
+            if h.state().selected != Some(NodeRef::Entity(payment)) {
+                h.key_press(Key::N);
+                h.run_steps(2);
+            }
+        }
+        assert_eq!((h.state().selected, h.state().details_tab), (Some(NodeRef::Entity(payment)), Tab::Rules));
+        assert_eq!(h.state().scene.as_ref().unwrap().findings.len(), 6);
+        shot(&mut h, "rules-issues");
+
+        // And its change, compared with the example: REFUND has a new rule and a changed one.
+        let changed = text("schema.mmd", &crate::source::readme::changed());
+        let mut h = Harness::builder()
+            .with_size(size)
+            .wgpu()
+            .build_eframe(|cc| ErApp::new(cc, Some(Source::Diff { old: Side::example(), new: changed.clone() })));
+        h.run_steps(30);
+        let ctx = h.ctx.clone();
+        let refund = entity(&h, "REFUND");
+        h.state_mut().apply(&ctx, Action::Reveal(refund), 0.0);
+        h.state_mut().apply(&ctx, Action::DetailsTab(Tab::Rules), 0.0);
+        assert_eq!(h.state().status, "commerce.mmd → schema.mmd · entities ~2 · rules +1 ~1");
+        shot(&mut h, "rules-diff");
+
         // Roadmap: the example with v2.1 selected.
         let mut h = Harness::builder()
             .with_size(size)

@@ -640,4 +640,33 @@ mod tests {
         let first = text(dir.path(), &t).lines().next().unwrap().to_owned();
         assert!(first.starts_with("docs/model.mmd: warning[check]: `ernuance check` finds 1 error in the diagram"), "{first}");
     }
+
+    #[test]
+    fn the_readme_shows_what_trace_prints_for_its_project() {
+        // "Business rules by example" shows three files of a project and what `trace` says about
+        // them, before and after a rule changes.
+        use crate::source::{EXAMPLE, readme};
+        let f = Fixture::new();
+        f.commit("schema.mmd", EXAMPLE, "the model");
+        let files = ["supabase/migrations/0007_refunds.sql", "src/refunds.ts", "src/refunds.test.ts"];
+        for file in files {
+            f.write(file, &readme::file(file));
+        }
+        let (model, roots) = (f.dir.path().join("schema.mmd"), [f.dir.path().join("src"), f.dir.path().join("supabase")]);
+        let request = Request { roots: &roots, marker: "rule:", since: None, strict: false, places: true };
+        let t = trace(&model, &parse_any(EXAMPLE), &request).unwrap();
+        readme::assert_shown(&text(f.dir.path(), &t), &readme::printed("ernuance trace schema.mmd --in src --in supabase --places"));
+        assert!(t.failed(), "a citation of no rule");
+        // The typo fixed, a statement changed, a rule added.
+        f.write(files[2], &readme::file(files[2]).replace("refund_only_capturd", "refund_only_captured"));
+        let now = readme::changed();
+        f.write("schema.mmd", &now);
+        let request = Request { roots: &roots, marker: "rule:", since: Some("HEAD"), strict: true, places: false };
+        let t = trace(&model, &parse_any(&now), &request).unwrap();
+        let printed = text(f.dir.path(), &t);
+        readme::assert_shown(&printed, &readme::printed("ernuance trace schema.mmd --in src --in supabase --strict --since HEAD"));
+        assert_eq!(printed.lines().count(), 5, "the README leaves no line out:\n{printed}");
+        assert!(t.failed(), "the new rule is not cited yet");
+    }
+
 }

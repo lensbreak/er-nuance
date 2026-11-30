@@ -1407,9 +1407,25 @@ mod tests {
     #[test]
     fn the_example_in_the_readme_is_a_model_without_findings() {
         // Someone will paste it: it has to be what it shows.
-        let d = crate::mermaid::parse_any(include_str!("../README.md"));
-        assert_eq!((d.rules.rules.len(), d.rules.lifecycles.len()), (2, 1));
+        let d = crate::mermaid::parse_any(&crate::source::readme::model());
+        assert_eq!((d.entities.len(), d.rules.rules.len(), d.rules.lifecycles.len()), (3, 2, 1));
         assert!(check(&d).is_empty(), "{:#?}", check(&d));
+    }
+
+    #[test]
+    fn the_rule_lines_that_the_readme_quotes_are_lines_of_the_example() {
+        // "Business rules by example" says that they are, and shows what is printed for them.
+        let model = crate::source::readme::model();
+        let known: Vec<&str> = crate::source::EXAMPLE.lines().chain(model.lines()).map(str::trim).collect();
+        let quoted: Vec<&str> = include_str!("../README.md")
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("%% rule ") || l.starts_with("%% lifecycle "))
+            .collect();
+        assert!(quoted.len() > 25, "{}", quoted.len());
+        for line in quoted {
+            assert!(known.contains(&line), "neither in the example nor in the model of the README: {line}");
+        }
     }
 
     const FIRST: usize = 14;
