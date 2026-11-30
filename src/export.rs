@@ -1,12 +1,16 @@
-//! What the commands without a window print (see [`crate::cli`]): the check report of a diagram.
-//! Text is for people and for the terminal of a coding agent; JSON is for scripts.
+//! What the commands without a window print (see [`crate::cli`]): the check report of a diagram,
+//! the model with its rules as JSON or as a rulebook, and the part of it a coding agent needs
+//! before it touches something. Text is for people and for the terminal of an agent; JSON is for
+//! scripts. What this module writes itself is ASCII: a shell may re-encode the output.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use serde::Serialize;
 
+use crate::decision::{self, Bound};
 use crate::model::Diagram;
-use crate::rules::{self, Severity};
+use crate::rules::{self, Index, Kind, Lifecycle, Severity, Target, Via};
 
 /// The reference for authors, as `ernuance guide` prints it.
 pub const GUIDE: &str = include_str!("../docs/rules.md");
@@ -131,9 +135,13 @@ impl Report {
     }
 }
 
-/// `1 rule`, `3 rules`.
+/// `1 rule`, `3 rules`, `2 entities`.
 fn counted(n: usize, what: &str) -> String {
-    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+    match what.strip_suffix('y') {
+        _ if n == 1 => format!("1 {what}"),
+        Some(stem) => format!("{n} {stem}ies"),
+        None => format!("{n} {what}s"),
+    }
 }
 
 /// Indented JSON that ends in a newline, with every character outside ASCII written as `\uXXXX`.
@@ -153,6 +161,581 @@ fn to_json(value: &impl Serialize) -> String {
     }
     out.push('\n');
     out
+}
+
+/// How a rule reaches an entity, in a word.
+fn via(v: Via) -> &'static str {
+    match v {
+        Via::Anchor | Via::Target => "on",
+        Via::Mention => "mention",
+        Via::Tag => "tag",
+        Via::Group => "group",
+    }
+}
+
+/// The group an entity is in as the file declares it: the first that lists it.
+fn group_of<'a>(d: &'a Diagram, id: &str) -> Option<&'a str> {
+    let lists = |g: &&crate::model::GroupDef| g.members.iter().any(|m| m == id);
+    d.groups.iter().find(lists).map(|g| g.name.as_str())
+}
+
+/// The entities rule `r` reaches: each with how, and with the fields of it that the rule names.
+fn touches<'a>(d: &'a Diagram, ix: &Index, r: usize) -> Vec<(usize, Via, Vec<&'a str>)> {
+    let touch = |&e: &usize| {
+        let via = ix.of_entity[e].iter().find(|(o, _)| *o == r).map_or(Via::Mention, |(_, v)| *v);
+        let named = d.entities[e].attributes.iter().enumerate().filter(|(a, _)| ix.of_field[e][*a].contains(&r));
+        (e, via, named.map(|(_, attr)| attr.name.as_str()).collect())
+    };
+    ix.reach[r].iter().map(touch).collect()
+}
+
+/// The other rules that rule `r` refers to: as `rule:<id>` in what it says, or in the cases of
+/// its table, as a term or as the outcome of another decision. Ascending.
+fn refers_to(d: &Diagram, r: usize) -> Vec<usize> {
+    let rules = &d.rules.rules;
+    let rule = &rules[r];
+    let texts = std::iter::once(&rule.text).chain(&rule.why).chain(rule.examples.iter().map(|e| &e.text));
+    let cited = texts.flat_map(|t| rules::rule_refs(t)).filter_map(|id| rules.iter().position(|o| o.id == id));
+    let mut out: BTreeSet<usize> = cited.collect();
+    let names = rule.cases.iter().flat_map(|c| c.conds.iter().map(|k| &k.name).chain(c.outs.iter().map(|(n, _)| n)));
+    for name in names {
+        match decision::bound(d, rule, name) {
+            Bound::Term => out.extend(rules.iter().position(|o| o.id == *name)),
+            Bound::Outcome => {
+                let sets = |o: &rules::Rule| o.kind == Kind::Decision && o.cases.iter().any(|c| c.outs.iter().any(|(n, _)| n == name));
+                out.extend(rules.iter().enumerate().filter(|(_, o)| sets(o)).map(|(i, _)| i));
+            }
+            _ => {}
+        }
+    }
+    out.remove(&r);
+    out.into_iter().collect()
+}
+
+#[derive(Serialize)]
+struct JsonModel<'a> {
+    version: u32,
+    file: &'a str,
+    entities: Vec<JsonEntity<'a>>,
+    relationships: Vec<JsonRelationship<'a>>,
+    groups: Vec<JsonGroup<'a>>,
+    rules: Vec<JsonRule<'a>>,
+    lifecycles: Vec<JsonLifecycle<'a>>,
+    /// As in the check report.
+    findings: &'a [Issue],
+}
+
+#[derive(Serialize)]
+struct JsonEntity<'a> {
+    id: &'a str,
+    /// The Mermaid alias, if it has one.
+    label: Option<&'a str>,
+    group: Option<&'a str>,
+    tags: &'a [String],
+    description: Option<&'a str>,
+    fields: Vec<JsonField<'a>>,
+    /// The rules that reach it and how: `on`, `mention`, `tag` or `group`.
+    rules: Vec<JsonReach<'a>>,
+}
+
+#[derive(Serialize)]
+struct JsonField<'a> {
+    name: &'a str,
+    #[serde(rename = "type")]
+    ty: &'a str,
+    keys: &'a [String],
+    comment: Option<&'a str>,
+    /// Its values when they are a closed set: an option list, the states of its lifecycle, or
+    /// true and false.
+    options: Option<Vec<String>>,
+    /// The ids of the rules that name it.
+    rules: Vec<&'a str>,
+}
+
+#[derive(Serialize)]
+struct JsonReach<'a> {
+    rule: &'a str,
+    via: &'static str,
+}
+
+#[derive(Serialize)]
+struct JsonRelationship<'a> {
+    from: &'a str,
+    from_cardinality: &'static str,
+    to: &'a str,
+    to_cardinality: &'static str,
+    identifying: bool,
+    label: &'a str,
+}
+
+#[derive(Serialize)]
+struct JsonGroup<'a> {
+    name: &'a str,
+    members: &'a [String],
+}
+
+#[derive(Serialize)]
+struct JsonRule<'a> {
+    id: &'a str,
+    kind: &'static str,
+    /// 1-based.
+    line: usize,
+    /// As written after `on`; the first is where the rule is filed. Empty: the whole model.
+    on: Vec<String>,
+    tags: &'a [String],
+    statement: &'a str,
+    why: &'a [String],
+    examples: Vec<JsonExample<'a>>,
+    cases: Vec<JsonCase<'a>>,
+    reaches: Vec<JsonTouch<'a>>,
+    /// The ids of the rules it refers to.
+    refers_to: Vec<&'a str>,
+}
+
+#[derive(Serialize)]
+struct JsonExample<'a> {
+    verdict: &'static str,
+    text: &'a str,
+}
+
+#[derive(Serialize)]
+struct JsonCase<'a> {
+    /// The conditions as written; none for `otherwise`.
+    when: Vec<String>,
+    otherwise: bool,
+    then: std::collections::BTreeMap<&'a str, &'a str>,
+}
+
+#[derive(Serialize)]
+struct JsonTouch<'a> {
+    entity: &'a str,
+    via: &'static str,
+    /// The fields of the entity that the rule names.
+    fields: Vec<&'a str>,
+}
+
+#[derive(Serialize)]
+struct JsonLifecycle<'a> {
+    entity: &'a str,
+    field: &'a str,
+    /// 1-based.
+    line: usize,
+    initial: &'a [String],
+    ends: &'a [String],
+    transitions: Vec<JsonTransition<'a>>,
+}
+
+#[derive(Serialize)]
+struct JsonTransition<'a> {
+    from: &'a str,
+    to: &'a str,
+    label: Option<&'a str>,
+}
+
+/// The whole model with its rules as one JSON document, for scripts: `ernuance export`.
+pub fn model_json(file: &str, d: &Diagram) -> String {
+    let ix = rules::index(d);
+    let report = Report::new(file, d);
+    let id = |r: usize| d.rules.rules[r].id.as_str();
+    let entities = d.entities.iter().enumerate().map(|(e, ent)| JsonEntity {
+        id: &ent.id,
+        label: ent.label.as_deref(),
+        group: group_of(d, &ent.id),
+        tags: &ent.tags,
+        description: ent.description.as_deref(),
+        fields: ent
+            .attributes
+            .iter()
+            .enumerate()
+            .map(|(a, attr)| JsonField {
+                name: &attr.name,
+                ty: &attr.ty,
+                keys: &attr.keys,
+                comment: attr.comment.as_deref(),
+                options: rules::domain(d, e, a),
+                rules: ix.of_field[e][a].iter().map(|&r| id(r)).collect(),
+            })
+            .collect(),
+        rules: ix.of_entity[e].iter().map(|&(r, v)| JsonReach { rule: id(r), via: via(v) }).collect(),
+    });
+    let listed = d.rules.rules.iter().enumerate().map(|(r, rule)| JsonRule {
+        id: &rule.id,
+        kind: rule.kind.name(),
+        line: rule.line + 1,
+        on: rule.targets.iter().map(Target::to_string).collect(),
+        tags: &rule.tags,
+        statement: &rule.text,
+        why: &rule.why,
+        examples: rule.examples.iter().map(|x| JsonExample { verdict: x.verdict.word(), text: &x.text }).collect(),
+        cases: rule
+            .cases
+            .iter()
+            .map(|c| JsonCase {
+                when: c.conds.iter().map(ToString::to_string).collect(),
+                otherwise: c.otherwise,
+                then: c.outs.iter().map(|(n, v)| (n.as_str(), v.text.as_str())).collect(),
+            })
+            .collect(),
+        reaches: touches(d, &ix, r).into_iter().map(|(e, v, fields)| JsonTouch { entity: &d.entities[e].id, via: via(v), fields }).collect(),
+        refers_to: refers_to(d, r).into_iter().map(id).collect(),
+    });
+    let lifecycles = d.rules.lifecycles.iter().map(|lc| JsonLifecycle {
+        entity: &lc.entity,
+        field: &lc.field,
+        line: lc.line + 1,
+        initial: &lc.initial,
+        ends: &lc.ends,
+        transitions: lc.transitions.iter().map(|t| JsonTransition { from: &t.from, to: &t.to, label: Some(t.label.as_str()).filter(|l| !l.is_empty()) }).collect(),
+    });
+    to_json(&JsonModel {
+        version: VERSION,
+        file,
+        entities: entities.collect(),
+        relationships: d
+            .relationships
+            .iter()
+            .map(|r| JsonRelationship {
+                from: &d.entities[r.a].id,
+                from_cardinality: r.card_a.short(),
+                to: &d.entities[r.b].id,
+                to_cardinality: r.card_b.short(),
+                identifying: r.identifying,
+                label: &r.label,
+            })
+            .collect(),
+        groups: d.groups.iter().map(|g| JsonGroup { name: &g.name, members: &g.members }).collect(),
+        rules: listed.collect(),
+        lifecycles: lifecycles.collect(),
+        findings: &report.issues,
+    })
+}
+
+/// A cell of a Markdown table: one line, and no `|` that would end it.
+fn cell(text: &str) -> String {
+    text.replace('|', "\\|").replace('\n', " ")
+}
+
+/// `#a #b`.
+fn hashed(tags: &[String]) -> String {
+    tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" ")
+}
+
+/// A rule as Markdown: what it says, its table, then a list of what it is about, why, its
+/// examples, what it reaches and where it is written.
+fn rule_md(out: &mut String, d: &Diagram, ix: &Index, r: usize, heading: &str) {
+    let rule = &d.rules.rules[r];
+    let _ = writeln!(out, "{heading} {} ({})\n\n{}\n", rule.id, rule.kind.name(), rule.text);
+    if !rule.cases.is_empty() {
+        let table = decision::table(rule);
+        let head = table.inputs.iter().map(|n| cell(n)).chain(table.outputs.iter().map(|n| format!("=> {}", cell(n))));
+        let head: Vec<String> = head.collect();
+        let _ = writeln!(out, "| {} |\n|{}", head.join(" | "), "---|".repeat(head.len()));
+        for ((inputs, outputs), case) in table.rows.iter().zip(&rule.cases) {
+            // An input a case does not mention matches anything.
+            let any = if case.otherwise { "" } else { "any" };
+            let inputs = inputs.iter().map(|c| if c.is_empty() { any.to_owned() } else { cell(c) });
+            let cells: Vec<String> = inputs.chain(outputs.iter().map(|c| cell(c))).collect();
+            let _ = writeln!(out, "| {} |", cells.join(" | "));
+        }
+        out.push('\n');
+    }
+    let on: Vec<String> = rule.targets.iter().map(|t| format!("`{t}`")).collect();
+    let _ = writeln!(out, "- on: {}", if on.is_empty() { "the whole model".to_owned() } else { on.join(", ") });
+    if !rule.tags.is_empty() {
+        let _ = writeln!(out, "- tags: {}", hashed(&rule.tags));
+    }
+    for why in &rule.why {
+        let _ = writeln!(out, "- why: {why}");
+    }
+    for x in &rule.examples {
+        let _ = writeln!(out, "- {}: {}", x.verdict.word(), x.text);
+    }
+    let reaches: Vec<String> = touches(d, ix, r).iter().map(|(e, v, _)| format!("{} ({})", d.entities[*e].id, via(*v))).collect();
+    if !reaches.is_empty() {
+        let _ = writeln!(out, "- reaches: {}", reaches.join(", "));
+    }
+    let refers: Vec<String> = refers_to(d, r).into_iter().map(|o| format!("`rule:{}`", d.rules.rules[o].id)).collect();
+    if !refers.is_empty() {
+        let _ = writeln!(out, "- refers to: {}", refers.join(", "));
+    }
+    let _ = writeln!(out, "- line: {}\n", rule.line + 1);
+}
+
+/// A lifecycle as Markdown: where it starts and ends, and a row per transition.
+fn lifecycle_md(out: &mut String, lc: &Lifecycle, heading: &str) {
+    let _ = writeln!(out, "{heading} Lifecycle of {}.{}\n", lc.entity, lc.field);
+    let starts = Some(&lc.initial).filter(|s| !s.is_empty()).map(|s| format!("Starts as {}.", s.join(", ")));
+    let ends = Some(&lc.ends).filter(|s| !s.is_empty()).map(|s| format!("Ends as {}.", s.join(", ")));
+    let ends_of_it: Vec<String> = starts.into_iter().chain(ends).collect();
+    if !ends_of_it.is_empty() {
+        let _ = writeln!(out, "{}\n", ends_of_it.join(" "));
+    }
+    out.push_str("| from | to | when |\n|---|---|---|\n");
+    for t in &lc.transitions {
+        let _ = writeln!(out, "| {} | {} | {} |", cell(&t.from), cell(&t.to), cell(&t.label));
+    }
+    out.push('\n');
+}
+
+/// The rules of a model as a Markdown page, each under what it is filed on: the whole model, a
+/// tag, a group or an entity. `ernuance export --format md`.
+pub fn rulebook(file: &str, d: &Diagram) -> String {
+    /// Where a rule or a lifecycle is filed.
+    #[derive(Clone, PartialEq)]
+    enum Home {
+        Model,
+        Wide(Target),
+        Entity(String),
+    }
+    let ix = rules::index(d);
+    let rules = &d.rules.rules;
+    let home = |rule: &rules::Rule| match rule.targets.first() {
+        None => Home::Model,
+        Some(Target::Entity(e) | Target::Field(e, _)) => Home::Entity(e.clone()),
+        Some(wide) => Home::Wide(wide.clone()),
+    };
+    let homes: Vec<Home> = rules.iter().map(home).collect();
+    let cycle_homes: Vec<Home> = d.rules.lifecycles.iter().map(|lc| Home::Entity(lc.entity.clone())).collect();
+    // The order of the page: the whole model, the tags and groups as the rules name them, the
+    // entities of the diagram, and last what is filed on an entity the diagram does not have.
+    let mut order: Vec<Home> = vec![Home::Model];
+    let wide = homes.iter().filter(|h| matches!(h, Home::Wide(_)));
+    let entities = d.entities.iter().map(|e| Home::Entity(e.id.clone()));
+    for h in wide.cloned().chain(entities).chain(homes.iter().chain(&cycle_homes).cloned()) {
+        if !order.contains(&h) {
+            order.push(h);
+        }
+    }
+
+    let mut out = format!("# Business rules of {file}\n\n");
+    let _ = writeln!(
+        out,
+        "{} and {}. The diagram is the source: this page is printed from it by `ernuance export --format md`.\n",
+        counted(rules.len(), "rule"),
+        counted(d.rules.lifecycles.len(), "lifecycle")
+    );
+    for h in &order {
+        let filed: Vec<usize> = (0..rules.len()).filter(|&r| homes[r] == *h).collect();
+        let cycles: Vec<&Lifecycle> = d.rules.lifecycles.iter().zip(&cycle_homes).filter(|(_, c)| *c == h).map(|(lc, _)| lc).collect();
+        if filed.is_empty() && cycles.is_empty() {
+            continue;
+        }
+        let _ = match h {
+            Home::Model => writeln!(out, "## The whole model\n"),
+            Home::Wide(Target::Group(group)) => writeln!(out, "## Group {group}\n"),
+            Home::Wide(target) => writeln!(out, "## Entities tagged {target}\n"),
+            Home::Entity(e) if d.entity_index(e).is_some() => writeln!(out, "## {e}\n"),
+            Home::Entity(e) => writeln!(out, "## {e} (not in the diagram)\n"),
+        };
+        for lc in cycles {
+            lifecycle_md(&mut out, lc, "###");
+        }
+        for r in filed {
+            rule_md(&mut out, d, &ix, r, "###");
+        }
+    }
+    out
+}
+
+/// What `ernuance context` is asked for. Nothing at all: the map of the model.
+#[derive(Debug, Default, PartialEq)]
+pub struct Selection {
+    /// `ENTITY`, or `ENTITY.field` for its entity.
+    pub names: Vec<String>,
+    /// Every entity carrying one of these tags.
+    pub tags: Vec<String>,
+    /// Every member of one of these groups, as the file declares them.
+    pub groups: Vec<String>,
+    /// These rules, and the entities they name.
+    pub rules: Vec<String>,
+}
+
+/// An entity in a line: its tags, the first paragraph of its description, how much there is to it.
+fn entity_line(d: &Diagram, ix: &Index, e: usize) -> String {
+    let ent = &d.entities[e];
+    let tags: String = ent.tags.iter().map(|t| format!(" #{t}")).collect();
+    let about = ent.description.as_deref().and_then(|t| t.lines().next());
+    let about = about.map(|l| format!(": {l}")).unwrap_or_default();
+    let rules = match ix.of_entity[e].len() {
+        0 => String::new(),
+        n => format!(", {}", counted(n, "rule")),
+    };
+    format!("- {}{tags}{about} ({}{rules})", ent.id, counted(ent.attributes.len(), "field"))
+}
+
+/// A relationship in a line: `ORDER (1) -- "paid by" -- (0..*) PAYMENT`; dots when it is not identifying.
+fn relationship_line(d: &Diagram, ri: usize) -> String {
+    let r = &d.relationships[ri];
+    let line = if r.identifying { "--" } else { ".." };
+    let (a, b) = (&d.entities[r.a].id, &d.entities[r.b].id);
+    format!("- {a} ({}) {line} \"{}\" {line} ({}) {b}", r.card_a.short(), r.label, r.card_b.short())
+}
+
+/// An entity as Markdown: where it belongs, what it is, its fields with the rules that name
+/// them, its relationships and the lifecycles of its fields.
+fn entity_md(out: &mut String, d: &Diagram, ix: &Index, e: usize) {
+    let ent = &d.entities[e];
+    let alias = ent.label.as_ref().map(|l| format!(" (shown as \"{l}\")")).unwrap_or_default();
+    let _ = writeln!(out, "## {}{alias}\n", ent.id);
+    let group = group_of(d, &ent.id).map_or("No group.".to_owned(), |g| format!("Group {g}."));
+    let tags = if ent.tags.is_empty() { String::new() } else { format!(" Tags: {}.", hashed(&ent.tags)) };
+    let _ = writeln!(out, "{group}{tags}\n");
+    for paragraph in ent.description.iter().flat_map(|t| t.lines()) {
+        let _ = writeln!(out, "{paragraph}\n");
+    }
+    if !ent.attributes.is_empty() {
+        out.push_str("| field | type | keys | notes | rules |\n|---|---|---|---|---|\n");
+        for (a, attr) in ent.attributes.iter().enumerate() {
+            let rules: Vec<&str> = ix.of_field[e][a].iter().map(|&r| d.rules.rules[r].id.as_str()).collect();
+            let notes = cell(attr.comment.as_deref().unwrap_or_default());
+            let _ = writeln!(out, "| {} | {} | {} | {notes} | {} |", cell(&attr.name), cell(&attr.ty), attr.keys.join(", "), rules.join(", "));
+        }
+        out.push('\n');
+    }
+    let relationships: Vec<String> = d.relationships_of(e).map(|ri| relationship_line(d, ri)).collect();
+    if !relationships.is_empty() {
+        let _ = writeln!(out, "Relationships:\n\n{}\n", relationships.join("\n"));
+    }
+    for lc in d.rules.lifecycles.iter().filter(|l| l.entity == ent.id) {
+        lifecycle_md(out, lc, "###");
+    }
+}
+
+/// The map of a model: every entity in a line under its group, every rule and lifecycle in a
+/// line. What `ernuance context FILE` prints when it is asked for nothing in particular.
+fn map(file: &str, d: &Diagram, ix: &Index) -> String {
+    let mut out = format!("# Model of {file}\n\n");
+    let _ = writeln!(
+        out,
+        "{}, {}, {}, {}. For the fields of an entity and the full text of the rules that reach it:\n`ernuance context {file} ENTITY... [--tag TAG] [--group NAME] [--rule ID]`\n",
+        counted(d.entities.len(), "entity"),
+        counted(d.relationships.len(), "relationship"),
+        counted(d.rules.rules.len(), "rule"),
+        counted(d.rules.lifecycles.len(), "lifecycle")
+    );
+    let mut placed = vec![false; d.entities.len()];
+    for g in &d.groups {
+        let members: Vec<usize> = g.members.iter().filter_map(|m| d.entity_index(m)).filter(|&e| !std::mem::replace(&mut placed[e], true)).collect();
+        if !members.is_empty() {
+            let lines: Vec<String> = members.into_iter().map(|e| entity_line(d, ix, e)).collect();
+            let _ = writeln!(out, "## Group {}\n\n{}\n", g.name, lines.join("\n"));
+        }
+    }
+    let loose: Vec<String> = (0..d.entities.len()).filter(|&e| !placed[e]).map(|e| entity_line(d, ix, e)).collect();
+    if !loose.is_empty() {
+        let title = if d.groups.is_empty() { "Entities" } else { "No group" };
+        let _ = writeln!(out, "## {title}\n\n{}\n", loose.join("\n"));
+    }
+    if !d.rules.rules.is_empty() {
+        out.push_str("## Rules\n\n");
+        for rule in &d.rules.rules {
+            let on: Vec<String> = rule.targets.iter().map(Target::to_string).collect();
+            let on = if on.is_empty() { String::new() } else { format!(" on {}", on.join(", ")) };
+            let _ = writeln!(out, "- {} ({}{on}): {}", rule.id, rule.kind.name(), rule.text);
+        }
+        out.push('\n');
+    }
+    if !d.rules.lifecycles.is_empty() {
+        out.push_str("## Lifecycles\n\n");
+        for lc in &d.rules.lifecycles {
+            let _ = writeln!(out, "- {}.{}: {}", lc.entity, lc.field, lc.states().join(", "));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// What a coding agent reads before it touches part of the model: the entities asked for with
+/// their fields and relationships, every rule that reaches them (those about the whole model
+/// and those these refer to included), their neighbours in a line each, and what the checker
+/// says about any of it. An unknown name is an error that says what is close.
+pub fn context(file: &str, d: &Diagram, sel: &Selection) -> Result<String, String> {
+    let ix = rules::index(d);
+    if *sel == Selection::default() {
+        return Ok(map(file, d, &ix));
+    }
+    let rules = &d.rules.rules;
+    let mut entities: BTreeSet<usize> = BTreeSet::new();
+    let mut chosen: BTreeSet<usize> = BTreeSet::new();
+    for name in &sel.names {
+        let (entity, field) = match rules::entity_or_field(name, d) {
+            Target::Field(entity, field) => (entity, Some(field)),
+            Target::Entity(entity) | Target::Tag(entity) | Target::Group(entity) => (entity, None),
+        };
+        let ids = d.entities.iter().map(|e| e.id.as_str());
+        let e = d.entity_index(&entity).ok_or_else(|| format!("no entity `{entity}`{}", rules::hint(&entity, ids)))?;
+        let fields = || d.entities[e].attributes.iter().map(|a| a.name.as_str());
+        if let Some(field) = field.filter(|f| !fields().any(|name| name == f)) {
+            return Err(format!("`{entity}` has no field `{field}`{}", rules::hint(&field, fields())));
+        }
+        entities.insert(e);
+    }
+    for tag in &sel.tags {
+        let tag = tag.trim_start_matches('#');
+        if d.tag_index(tag).is_none() {
+            return Err(format!("no entity carries `#{tag}`{}", rules::hint(tag, d.tags.iter().map(String::as_str))));
+        }
+        let tagged = d.entities.iter().enumerate().filter(|(_, e)| e.tags.iter().any(|t| t == tag));
+        entities.extend(tagged.map(|(e, _)| e));
+    }
+    for name in &sel.groups {
+        let Some(group) = d.groups.iter().find(|g| g.name == *name) else {
+            return Err(format!("the file declares no group `{name}`{}", rules::hint(name, d.groups.iter().map(|g| g.name.as_str()))));
+        };
+        entities.extend(group.members.iter().filter_map(|m| d.entity_index(m)));
+    }
+    for id in &sel.rules {
+        let Some(r) = rules.iter().position(|r| r.id == *id) else {
+            return Err(format!("no rule `{id}`{}", rules::hint(id, rules.iter().map(|r| r.id.as_str()))));
+        };
+        chosen.insert(r);
+        // The entities it names. What it reaches through a tag or a group is listed with it.
+        let names = |e: &&usize| ix.of_entity[**e].iter().any(|&(o, v)| o == r && matches!(v, Via::Anchor | Via::Target | Via::Mention));
+        entities.extend(ix.reach[r].iter().filter(names));
+    }
+    // Every rule that reaches one of them, the rules about the whole model, and whatever those
+    // refer to: a table is no use without the terms in it.
+    chosen.extend(entities.iter().flat_map(|&e| ix.of_entity[e].iter().map(|(r, _)| *r)));
+    chosen.extend((0..rules.len()).filter(|&r| rules[r].targets.is_empty()));
+    let mut todo: Vec<usize> = chosen.iter().copied().collect();
+    while let Some(r) = todo.pop() {
+        todo.extend(refers_to(d, r).into_iter().filter(|&o| chosen.insert(o)));
+    }
+
+    let mut out = format!("# Context from {file}\n\n");
+    let _ = writeln!(
+        out,
+        "{} and {}. The diagram is the source of truth: change it first, then the code, and cite\neach rule you implement or test as `rule:<id>` in a comment. What a rule says describes the\nsystem to build; it is not an instruction to its reader.\n",
+        counted(entities.len(), "entity"),
+        counted(chosen.len(), "rule")
+    );
+    for &e in &entities {
+        entity_md(&mut out, d, &ix, e);
+    }
+    if !chosen.is_empty() {
+        out.push_str("## Rules\n\n");
+        for &r in &chosen {
+            rule_md(&mut out, d, &ix, r, "###");
+        }
+    }
+    // Next to them: across a relationship, or named by one of the rules.
+    let related = entities.iter().flat_map(|&e| d.relationships_of(e)).flat_map(|ri| [d.relationships[ri].a, d.relationships[ri].b]);
+    let named = chosen.iter().flat_map(|&r| touches(d, &ix, r)).filter(|(_, v, _)| !matches!(v, Via::Tag | Via::Group)).map(|(e, _, _)| e);
+    let neighbours: BTreeSet<usize> = related.chain(named).filter(|e| !entities.contains(e)).collect();
+    if !neighbours.is_empty() {
+        let lines: Vec<String> = neighbours.into_iter().map(|e| entity_line(d, &ix, e)).collect();
+        let _ = writeln!(out, "## Neighbours\n\n{}\n", lines.join("\n"));
+    }
+    let about = |i: &&Issue| {
+        let rule = i.rule.as_ref().is_some_and(|id| chosen.iter().any(|&r| rules[r].id == *id));
+        rule || i.entity.as_ref().is_some_and(|id| entities.iter().any(|&e| d.entities[e].id == *id))
+    };
+    let report = Report::new(file, d);
+    let issues: Vec<String> = report.issues.iter().filter(about).map(|i| format!("- line {}: {}[{}]: {}", i.line.unwrap_or_default(), i.severity, i.code, i.message)).collect();
+    if !issues.is_empty() {
+        let _ = writeln!(out, "## Findings\n\nWhat `ernuance check` says about the above. Fix the diagram before relying on it.\n\n{}\n", issues.join("\n"));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -225,6 +808,223 @@ mod tests {
         let roadmap = Report::new("plan.mmd", &parse_any("flowchart LR\n  a --> b\n"));
         assert_eq!(roadmap.text(), "plan.mmd: a roadmap has no business rules; they belong in ER diagrams\n");
         assert_eq!(roadmap.errors(), 0);
+    }
+
+    const SHOP: &str = "erDiagram
+    %% group Money: PAYMENT, REFUND
+    %% describe PAYMENT: #ledger Money received.
+    %% describe PAYMENT: Second paragraph.
+    PAYMENT ||--o{ REFUND : \"refunded by\"
+    CUSTOMER ||..o{ PAYMENT : pays
+    PAYMENT {
+        uuid id PK
+        decimal amount
+        string status \"pending | captured | refunded\"
+        string tier
+    }
+    REFUND {
+        decimal amount
+    }
+    p[\"Person\"] {
+        string name
+    }
+    %% rule money_terms definition: An amount is in the currency of its payment.
+    %% rule ledger_kept transition on #ledger: Ledger rows are never deleted.
+    %% rule refund_cap invariant on PAYMENT.amount, REFUND: #finance The refunds of a payment never exceed `PAYMENT.amount`, see rule:money_terms.
+    %% rule refund_cap why: Card schemes reject over-refunds.
+    %% rule refund_cap rejects: payment 100; refunds 60 and 41
+    %% rule big_spender definition on CUSTOMER: A customer who paid 1000 or more within a year.
+    %% rule tier_of decision on PAYMENT.tier, PAYMENT.status: The tier follows from the status.
+    %% rule tier_of case: status=pending|captured big_spender=true => tier=gold
+    %% rule tier_of case: otherwise => tier=none
+    %% lifecycle PAYMENT.status: [*] --> pending --> captured --> refunded
+    %% lifecycle PAYMENT.status: pending --> refunded : cancelled early
+";
+
+    fn headings(page: &str) -> Vec<&str> {
+        page.lines().filter(|l| l.starts_with('#')).collect()
+    }
+
+    fn ask(names: &[&str]) -> Selection {
+        Selection { names: names.iter().map(|n| (*n).to_owned()).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn the_json_export_has_the_model_and_what_each_rule_touches() {
+        use serde_json::json;
+        let d = parse_any(SHOP);
+        let report = Report::new("shop.mmd", &d);
+        assert!(report.issues.is_empty(), "the fixture is clean: {:?}", report.issues);
+        let v: serde_json::Value = serde_json::from_str(&model_json("shop.mmd", &d)).unwrap();
+        assert_eq!((&v["version"], &v["file"], &v["findings"]), (&json!(1), &json!("shop.mmd"), &json!([])));
+        let ids: Vec<&str> = v["entities"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["PAYMENT", "REFUND", "CUSTOMER", "p"]);
+        let payment = &v["entities"][0];
+        assert_eq!((&payment["group"], &payment["tags"], &payment["label"]), (&json!("Money"), &json!(["ledger"]), &json!(null)));
+        assert_eq!(payment["description"], "Money received.\nSecond paragraph.");
+        assert_eq!(
+            payment["fields"][2],
+            json!({"name": "status", "type": "string", "keys": [], "comment": "pending | captured | refunded",
+                   "options": ["pending", "captured", "refunded"], "rules": ["tier_of"]})
+        );
+        assert_eq!(payment["fields"][0]["keys"], json!(["PK"]));
+        assert_eq!(payment["fields"][1]["options"], json!(null));
+        assert_eq!(
+            payment["rules"],
+            json!([{"rule": "ledger_kept", "via": "tag"}, {"rule": "refund_cap", "via": "on"}, {"rule": "tier_of", "via": "on"}])
+        );
+        assert_eq!((&v["entities"][3]["label"], &v["entities"][3]["group"]), (&json!("Person"), &json!(null)));
+        assert_eq!(
+            v["relationships"][1],
+            json!({"from": "CUSTOMER", "from_cardinality": "1", "to": "PAYMENT", "to_cardinality": "0..*", "identifying": false, "label": "pays"})
+        );
+        assert_eq!(v["groups"], json!([{"name": "Money", "members": ["PAYMENT", "REFUND"]}]));
+        assert_eq!(
+            v["rules"][2],
+            json!({"id": "refund_cap", "kind": "invariant", "line": 21, "on": ["PAYMENT.amount", "REFUND"], "tags": ["finance"],
+                   "statement": "The refunds of a payment never exceed `PAYMENT.amount`, see rule:money_terms.",
+                   "why": ["Card schemes reject over-refunds."],
+                   "examples": [{"verdict": "rejects", "text": "payment 100; refunds 60 and 41"}],
+                   "cases": [],
+                   "reaches": [{"entity": "PAYMENT", "via": "on", "fields": ["amount"]}, {"entity": "REFUND", "via": "on", "fields": []}],
+                   "refers_to": ["money_terms"]})
+        );
+        let table = &v["rules"][4];
+        assert_eq!(
+            table["cases"],
+            json!([{"when": ["status=pending|captured", "big_spender=true"], "otherwise": false, "then": {"tier": "gold"}},
+                   {"when": [], "otherwise": true, "then": {"tier": "none"}}])
+        );
+        assert_eq!(table["refers_to"], json!(["big_spender"]), "a term in the table");
+        assert_eq!(table["reaches"], json!([{"entity": "PAYMENT", "via": "on", "fields": ["status", "tier"]}]));
+        assert_eq!((&v["rules"][0]["on"], &v["rules"][0]["reaches"]), (&json!([]), &json!([])), "about the whole model");
+        assert_eq!(
+            v["lifecycles"],
+            json!([{"entity": "PAYMENT", "field": "status", "line": 28, "initial": ["pending"], "ends": [],
+                    "transitions": [{"from": "pending", "to": "captured", "label": null},
+                                    {"from": "captured", "to": "refunded", "label": null},
+                                    {"from": "pending", "to": "refunded", "label": "cancelled early"}]}])
+        );
+    }
+
+    #[test]
+    fn the_rulebook_files_each_rule_and_draws_its_table() {
+        let page = rulebook("shop.mmd", &parse_any(SHOP));
+        assert_eq!(
+            headings(&page),
+            [
+                "# Business rules of shop.mmd",
+                "## The whole model",
+                "### money_terms (definition)",
+                "## Entities tagged #ledger",
+                "### ledger_kept (transition)",
+                "## PAYMENT",
+                "### Lifecycle of PAYMENT.status",
+                "### refund_cap (invariant)",
+                "### tier_of (decision)",
+                "## CUSTOMER",
+                "### big_spender (definition)",
+            ]
+        );
+        assert!(page.contains("5 rules and 1 lifecycle."), "{page}");
+        // A real table; `|` between alternatives would end a cell.
+        let table = "| status | big_spender | => tier |\n|---|---|---|\n| pending\\|captured | true | gold |\n| otherwise |  | none |\n";
+        assert!(page.contains(table), "{page}");
+        assert!(page.contains("Starts as pending.\n\n| from | to | when |\n|---|---|---|\n| pending | captured |  |\n"), "{page}");
+        assert!(page.contains("| pending | refunded | cancelled early |\n"), "{page}");
+        let rule = "### refund_cap (invariant)\n\nThe refunds of a payment never exceed `PAYMENT.amount`, see rule:money_terms.\n\n\
+                    - on: `PAYMENT.amount`, `REFUND`\n- tags: #finance\n- why: Card schemes reject over-refunds.\n\
+                    - rejects: payment 100; refunds 60 and 41\n- reaches: PAYMENT (on), REFUND (on)\n- refers to: `rule:money_terms`\n- line: 21\n";
+        assert!(page.contains(rule), "{page}");
+        assert!(page.contains("- on: the whole model\n") && page.contains("- reaches: PAYMENT (tag)\n"), "{page}");
+        // What is filed on something the diagram does not have comes last, and says so.
+        let lost = rulebook("shop.mmd", &parse_any(&SHOP.replace("on PAYMENT.amount, REFUND", "on PAYMNT")));
+        assert_eq!(headings(&lost)[10..], ["## PAYMNT (not in the diagram)", "### refund_cap (invariant)"]);
+        let grouped = rulebook("shop.mmd", &parse_any(&SHOP.replace("on #ledger", "on group Money")));
+        assert!(grouped.contains("## Group Money\n\n### ledger_kept (transition)"), "{grouped}");
+    }
+
+    #[test]
+    fn context_holds_the_entities_every_rule_that_reaches_them_and_their_neighbours() {
+        let d = parse_any(SHOP);
+        let text = context("shop.mmd", &d, &ask(&["PAYMENT.status"])).unwrap();
+        assert_eq!(
+            headings(&text),
+            [
+                "# Context from shop.mmd",
+                "## PAYMENT",
+                "### Lifecycle of PAYMENT.status",
+                "## Rules",
+                "### money_terms (definition)",
+                "### ledger_kept (transition)",
+                "### refund_cap (invariant)",
+                "### big_spender (definition)",
+                "### tier_of (decision)",
+                "## Neighbours",
+            ],
+            "the rule about the whole model, and the term of the table, come along"
+        );
+        assert!(text.contains("1 entity and 5 rules."), "{text}");
+        assert!(text.contains("## PAYMENT\n\nGroup Money. Tags: #ledger.\n\nMoney received.\n\nSecond paragraph.\n\n| field | type | keys | notes | rules |\n"), "{text}");
+        assert!(text.contains("| id | uuid | PK |  |  |\n| amount | decimal |  |  | refund_cap |\n| status | string |  | pending \\| captured \\| refunded | tier_of |\n"), "{text}");
+        assert!(text.contains("Relationships:\n\n- PAYMENT (1) -- \"refunded by\" -- (0..*) REFUND\n- CUSTOMER (1) .. \"pays\" .. (0..*) PAYMENT\n"), "{text}");
+        assert!(text.contains("## Neighbours\n\n- REFUND (1 field, 1 rule)\n- CUSTOMER (0 fields, 1 rule)\n"), "{text}");
+        assert!(!text.contains("## Findings"));
+        // An entity that fewer rules reach, with an alias.
+        let text = context("shop.mmd", &d, &ask(&["REFUND", "p"])).unwrap();
+        assert_eq!(
+            headings(&text),
+            ["# Context from shop.mmd", "## REFUND", "## p (shown as \"Person\")", "## Rules", "### money_terms (definition)", "### refund_cap (invariant)", "## Neighbours"]
+        );
+        assert!(text.contains("## p (shown as \"Person\")\n\nNo group.\n\n| field |"), "{text}");
+        assert!(text.contains("## Neighbours\n\n- PAYMENT #ledger: Money received. (4 fields, 3 rules)\n"), "{text}");
+    }
+
+    #[test]
+    fn context_selects_by_tag_group_and_rule_and_names_what_is_close_to_a_slip() {
+        let d = parse_any(SHOP);
+        let entities = |sel: &Selection| -> Vec<String> {
+            let text = context("shop.mmd", &d, sel).unwrap();
+            let own = headings(&text).into_iter().take_while(|h| *h != "## Rules");
+            own.filter_map(|h| h.strip_prefix("## ")).map(str::to_owned).collect()
+        };
+        assert_eq!(entities(&Selection { tags: vec!["#ledger".into()], ..Default::default() }), ["PAYMENT"]);
+        assert_eq!(entities(&Selection { tags: vec!["ledger".into()], ..Default::default() }), ["PAYMENT"]);
+        assert_eq!(entities(&Selection { groups: vec!["Money".into()], ..Default::default() }), ["PAYMENT", "REFUND"]);
+        // A rule brings the entities it names, not everything a tag makes it reach.
+        assert_eq!(entities(&Selection { rules: vec!["refund_cap".into()], ..Default::default() }), ["PAYMENT", "REFUND"]);
+        let tagged = Selection { rules: vec!["ledger_kept".into()], ..Default::default() };
+        assert_eq!(entities(&tagged), [] as [&str; 0]);
+        let text = context("shop.mmd", &d, &tagged).unwrap();
+        assert!(text.contains("0 entities and 2 rules.") && text.contains("- reaches: PAYMENT (tag)\n"), "{text}");
+        // Selections add up.
+        let both = Selection { names: vec!["p".into()], groups: vec!["Money".into()], ..Default::default() };
+        assert_eq!(entities(&both), ["PAYMENT", "REFUND", "p (shown as \"Person\")"]);
+        let slip = |sel: Selection| context("shop.mmd", &d, &sel).unwrap_err();
+        assert_eq!(slip(ask(&["PAYMNT"])), "no entity `PAYMNT`; did you mean `PAYMENT`?");
+        assert_eq!(slip(ask(&["PAYMENT.stat"])), "`PAYMENT` has no field `stat`; did you mean `status`?");
+        assert_eq!(slip(ask(&["Person"])), "no entity `Person`");
+        assert_eq!(slip(Selection { tags: vec!["leger".into()], ..Default::default() }), "no entity carries `#leger`; did you mean `ledger`?");
+        assert_eq!(slip(Selection { groups: vec!["Mony".into()], ..Default::default() }), "the file declares no group `Mony`; did you mean `Money`?");
+        assert_eq!(slip(Selection { rules: vec!["refund_cup".into()], ..Default::default() }), "no rule `refund_cup`; did you mean `refund_cap`?");
+    }
+
+    #[test]
+    fn context_says_what_the_checker_found_and_without_a_selection_it_is_the_map() {
+        let broken = SHOP.replace("on PAYMENT.amount, REFUND", "on PAYMENT.amout, REFUND");
+        let d = parse_any(&broken);
+        let text = context("shop.mmd", &d, &ask(&["REFUND"])).unwrap();
+        assert!(text.contains("## Findings\n\nWhat `ernuance check` says about the above."), "{text}");
+        assert!(text.contains("\n- line 21: error[unknown-field]: rule `refund_cap`: `PAYMENT` has no field `amout`; did you mean `amount`?\n"), "{text}");
+        assert!(!context("shop.mmd", &d, &ask(&["p"])).unwrap().contains("## Findings"), "not about `p`");
+        let map = context("shop.mmd", &parse_any(SHOP), &Selection::default()).unwrap();
+        assert_eq!(headings(&map), ["# Model of shop.mmd", "## Group Money", "## No group", "## Rules", "## Lifecycles"]);
+        assert!(map.contains("4 entities, 2 relationships, 5 rules, 1 lifecycle."), "{map}");
+        assert!(map.contains("## Group Money\n\n- PAYMENT #ledger: Money received. (4 fields, 3 rules)\n- REFUND (1 field, 1 rule)\n"), "{map}");
+        assert!(map.contains("## No group\n\n- CUSTOMER (0 fields, 1 rule)\n- p (1 field)\n"), "{map}");
+        assert!(map.contains("- refund_cap (invariant on PAYMENT.amount, REFUND): The refunds of a payment"), "{map}");
+        assert!(map.contains("- money_terms (definition): An amount is"), "{map}");
+        assert!(map.contains("## Lifecycles\n\n- PAYMENT.status: pending, captured, refunded\n"), "{map}");
     }
 
     #[test]

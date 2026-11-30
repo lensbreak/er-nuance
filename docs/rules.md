@@ -201,8 +201,13 @@ ernuance guide
 - `-o FILE` writes the output to a file as UTF-8. Prefer it to `>` in Windows PowerShell, which
   re-encodes what a program prints.
 - `context` prints the named entities with their fields and relationships, their neighbours, and
-  every rule, lifecycle and decision table that reaches them.
-- `export` prints the whole model with its rules, as JSON or as a Markdown rulebook.
+  every rule, lifecycle and decision table that reaches them, together with the rules about the
+  whole model and the rules those refer to. `ENTITY.field` asks for its entity; `--rule ID` for the
+  rule and the entities it names. Without a selection it prints the map of the model: every entity
+  and every rule in a line.
+- `export` prints the whole model with its rules as one JSON document (`version`, `entities`,
+  `relationships`, `groups`, `rules`, `lifecycles`, `findings`; each rule says what it reaches and
+  how: `on`, `mention`, `tag` or `group`), or with `--format md` the rules as a Markdown rulebook.
 - `trace` looks for `rule:<id>` in the files under the given paths (default: the current directory)
   and reports rules that nothing cites and citations of rules that do not exist. `--since REV` also
   lists the rules added, changed or removed since that revision with the places that cite them.
@@ -213,7 +218,8 @@ ernuance guide
 
 The diagram is the source of truth. Change it first, then the code.
 
-1. Before touching a table or its logic, read `ernuance context FILE ENTITY...`.
+1. Before touching a table or its logic, read `ernuance context FILE ENTITY...`. Start with
+   `ernuance context FILE` when you do not know the model yet.
 2. To add or change a rule, edit the diagram file. Keep the id when the meaning stays; pick a new
    id when it does not.
 3. Run `ernuance check FILE --deny-warnings` and fix every finding from its message.

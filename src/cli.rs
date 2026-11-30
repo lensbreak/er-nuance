@@ -1,5 +1,5 @@
 //! Command line: `ernuance [FILE]` views a diagram, `ernuance diff …` compares two versions of one.
-//! `ernuance check` and `ernuance guide` print and exit: no window opens.
+//! `ernuance check`, `guide`, `export` and `context` print and exit: no window opens.
 
 use std::path::{Path, PathBuf};
 
@@ -69,6 +69,46 @@ enum Command {
         #[arg(short, long, value_name = "FILE")]
         output: Option<PathBuf>,
     },
+    /// Print the whole model with its business rules: JSON for scripts, or a Markdown rulebook.
+    Export {
+        /// The diagram (.mmd, or Markdown with ```mermaid blocks).
+        file: PathBuf,
+        #[arg(long, value_enum, default_value_t = Page::Json)]
+        format: Page,
+        /// Write to FILE as UTF-8 instead of printing (Windows PowerShell re-encodes `>`).
+        #[arg(short, long, value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
+    /// Print what to read before touching part of the model: entities, and the rules that reach them.
+    ///
+    ///   ernuance context FILE                    the map: every entity and rule in a line
+    ///   ernuance context FILE ORDER PAYMENT      these entities: fields, relationships, lifecycles,
+    ///                                            every rule that reaches them, their neighbours
+    ///   ernuance context FILE --tag pii          every entity carrying #pii
+    ///   ernuance context FILE --group Payments   every member of the group
+    ///   ernuance context FILE --rule refund_cap  the rule and the entities it names
+    ///
+    /// The selections add up. `ENTITY.field` asks for its entity.
+    #[command(verbatim_doc_comment)]
+    Context {
+        /// The diagram (.mmd, or Markdown with ```mermaid blocks).
+        file: PathBuf,
+        /// Entities, by id.
+        #[arg(value_name = "ENTITY")]
+        names: Vec<String>,
+        /// Every entity carrying this tag (without `#`, which starts a comment in a shell).
+        #[arg(long = "tag", value_name = "TAG")]
+        tags: Vec<String>,
+        /// Every member of this group.
+        #[arg(long = "group", value_name = "NAME")]
+        groups: Vec<String>,
+        /// This rule, and the entities it names.
+        #[arg(long = "rule", value_name = "ID")]
+        rules: Vec<String>,
+        /// Write to FILE as UTF-8 instead of printing (Windows PowerShell re-encodes `>`).
+        #[arg(short, long, value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +117,14 @@ enum Format {
     Text,
     /// One versioned JSON document, for scripts.
     Json,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    /// The model and its rules as one versioned JSON document.
+    Json,
+    /// The rules as a Markdown page, each under what it is filed on.
+    Md,
 }
 
 #[derive(Debug, PartialEq)]
@@ -145,7 +193,46 @@ where
             printed(text, output, failed)
         }),
         Some(Command::Guide { output }) => Ok(printed(export::GUIDE.to_owned(), output, false)),
+        Some(Command::Export {
+            file,
+            format,
+            output,
+        }) => load_er(&file).map(|(name, d)| {
+            let text = match format {
+                Page::Json => export::model_json(&name, &d),
+                Page::Md => export::rulebook(&name, &d),
+            };
+            printed(text, output, false)
+        }),
+        Some(Command::Context {
+            file,
+            names,
+            tags,
+            groups,
+            rules,
+            output,
+        }) => load_er(&file).and_then(|(name, d)| {
+            let selection = export::Selection {
+                names,
+                tags,
+                groups,
+                rules,
+            };
+            let text = export::context(&name, &d, &selection)?;
+            Ok(printed(text, output, false))
+        }),
     })
+}
+
+/// [`load`], for commands that are about an ER model.
+fn load_er(file: &Path) -> Result<(String, Diagram), String> {
+    let (name, d) = load(file)?;
+    if d.is_roadmap() {
+        return Err(format!(
+            "{name} is a roadmap: business rules belong in ER diagrams"
+        ));
+    }
+    Ok((name, d))
 }
 
 fn printed(text: String, to: Option<PathBuf>, failed: bool) -> Launch {
@@ -417,6 +504,34 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!((v["version"].as_u64(), v["errors"].as_u64()), (Some(1), Some(1)));
         assert_eq!(v["findings"][0]["code"].as_str(), Some("unknown-field"));
+    }
+
+    #[test]
+    fn export_and_context_print_the_model_and_refuse_a_roadmap() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("m.mmd");
+        std::fs::write(&model, RULED).unwrap();
+        let m = model.to_str().unwrap();
+        let p = printed(run(&["export", m]).unwrap());
+        let v: serde_json::Value = serde_json::from_str(&p.text).unwrap();
+        assert_eq!((p.status, v["rules"][0]["id"].as_str()), (0, Some("name_set")));
+        let p = printed(run(&["export", m, "--format", "md"]).unwrap());
+        assert!(p.text.starts_with("# Business rules of "), "{}", p.text);
+        // No selection: the map. With one: the entity and the rules that reach it.
+        let p = printed(run(&["context", m]).unwrap());
+        assert!(p.text.starts_with("# Model of "), "{}", p.text);
+        let p = printed(run(&["context", m, "A.name", "--rule", "name_set", "-o", "c.md"]).unwrap());
+        assert!(p.text.contains("## A\n") && p.text.contains("### name_set (invariant)"), "{}", p.text);
+        assert_eq!((p.status, p.to.as_deref()), (0, Some(Path::new("c.md"))));
+        let slip = run(&["context", m, "B", "--tag", "x", "--group", "y"]).unwrap_err();
+        assert_eq!(slip, "no entity `B`; did you mean `A`?");
+        // A roadmap has tickets, not a model with rules.
+        let plan = dir.path().join("plan.mmd");
+        std::fs::write(&plan, "flowchart LR\n  a --> b\n").unwrap();
+        for command in ["export", "context"] {
+            let refused = run(&[command, plan.to_str().unwrap()]).unwrap_err();
+            assert!(refused.ends_with("plan.mmd is a roadmap: business rules belong in ER diagrams"), "{refused}");
+        }
     }
 
     #[test]

@@ -775,7 +775,7 @@ pub(crate) fn mention_spans(line: &str) -> Vec<Range<usize>> {
 }
 
 /// The ids of the rules `text` refers to as `rule:<id>`.
-fn rule_refs(text: &str) -> Vec<&str> {
+pub(crate) fn rule_refs(text: &str) -> Vec<&str> {
     let id_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
     text.match_indices("rule:")
         .filter(|(i, _)| !text[..*i].chars().next_back().is_some_and(id_char))
