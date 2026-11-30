@@ -3713,7 +3713,7 @@ fn help_ui(ui: &mut egui::Ui) {
                 ("P", "hide / show both side panels"),
                 ("L", "re-layout from scratch"),
                 ("O", "roadmap: highlight open tickets"),
-                ("N / Shift+N", "roadmap: next / previous issue"),
+                ("N / Shift+N", "roadmap, business rules: next / previous issue"),
                 ("W", "roadmap: will do in the selected milestone"),
                 ("Shift-drag / Alt-drag", "roadmap: add a dependency / a conflict · ER: Shift adds a relationship"),
                 ("click / double-click edge", "select it / edit it (label; ER: also cardinalities)"),
@@ -3750,6 +3750,7 @@ fn help_ui(ui: &mut egui::Ui) {
         .weak(),
     );
     ui.label(RichText::new("Tags: `#TAG` in `%% describe` lines. Tags panel: click highlights, double-click expands only its groups.").weak());
+    ui.label(RichText::new("Business rules: `%% rule <id> <kind> on <target>: <statement>` lines. Rules panel: click outlines what a rule reaches, double-click expands only its groups. `ernuance guide` prints the reference.").weak());
     ui.label(
         RichText::new(
             "Diff: `ernuance diff FILE [REV | A..B | OTHER_FILE] [--staged]`, or Compare menu.",
@@ -4011,6 +4012,20 @@ mod screenshots {
         h.state_mut()
             .apply(&ctx, Action::Center(NodeRef::Entity(order)), 0.0);
         shot(&mut h, "navigator");
+
+        // Business rules: PAYMENT with its lifecycle, the rules that reach it, the fields they name.
+        let _ = std::fs::remove_file(crate::persist::sidecar_path(&file));
+        let mut h = Harness::builder()
+            .with_size(size)
+            .wgpu()
+            .build_eframe(|cc| ErApp::new(cc, Some(Source::View(Side::File(file.clone())))));
+        h.run_steps(30);
+        let ctx = h.ctx.clone();
+        let payment = entity(&h, "PAYMENT");
+        h.state_mut().apply(&ctx, Action::Reveal(payment), 0.0);
+        h.state_mut()
+            .apply(&ctx, Action::Toggle(NodeRef::Entity(payment)), 0.0);
+        shot(&mut h, "rules");
 
         // Diff: the first change (ORDER) with its fields.
         let (old_p, new_p) = diff_fixture(&dir);

@@ -1295,6 +1295,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_example_in_the_readme_is_a_model_without_findings() {
+        // Someone will paste it: it has to be what it shows.
+        let d = crate::mermaid::parse_any(include_str!("../README.md"));
+        assert_eq!((d.rules.rules.len(), d.rules.lifecycles.len()), (2, 1));
+        assert!(check(&d).is_empty(), "{:#?}", check(&d));
+    }
+
     const FIRST: usize = 14;
 
     #[test]

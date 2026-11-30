@@ -138,10 +138,24 @@ The **Grouping** menu switches between *from file*, *by name prefix* (`billing_i
 
 ## Business rules
 
+![Business rules: PAYMENT with its lifecycle and the rules that reach it; the left panel lists every rule, chips count the rules of each entity](docs/screenshots/rules.png)
+
 Rules live in the same file, next to the model they are about, again in comment lines:
 
 ```mermaid
 erDiagram
+    PAYMENT ||--o{ REFUND : "refunded by"
+    PAYMENT {
+        decimal amount
+        string status "pending | authorized | captured"
+    }
+    REFUND {
+        decimal amount
+    }
+    LOYALTY_ACCOUNT {
+        int points
+        string tier
+    }
     %% rule refund_cap invariant on PAYMENT.amount: The sum of `REFUND.amount` over the refunds of a payment never exceeds `PAYMENT.amount`.
     %% rule refund_cap why: Card schemes reject over-refunds.
     %% rule refund_cap rejects: payment 100.00; refunds 60.00 and 40.01
@@ -149,7 +163,6 @@ erDiagram
     %% rule loyalty_tier decision on LOYALTY_ACCOUNT.tier, LOYALTY_ACCOUNT.points: The tier follows from the points balance.
     %% rule loyalty_tier case: points<1000 => tier=bronze
     %% rule loyalty_tier case: points>=1000 => tier=silver
-    PAYMENT ||--o{ REFUND : "refunded by"
 ```
 
 - A rule has an id, a kind (`definition`, `access`, `derivation`, `decision`, `reaction`,
@@ -158,18 +171,41 @@ erDiagram
   sentence; a backticked `ENTITY.field` in it is a mention and is checked like a target.
 - `why`, `accepts`, `rejects` and `example` lines add the reason and concrete cases. `case` lines
   form the table of a `decision`; `lifecycle` lines say which status may follow which.
-- The details panel lists the rules that reach the selected entity (filed on it, mentioning it,
-  through a tag or through its group), its lifecycles and decision tables. With nothing selected it
-  lists the rules about the whole model.
+- The left panel lists the rules. Clicking one outlines everything it reaches on the canvas, a
+  double-click opens exactly the groups holding it. The details panel lists the rules that reach
+  the selected entity (filed on it, mentioning it, through a tag or through its group), its
+  lifecycles and decision tables; with nothing selected, the rules about the whole model. On the
+  canvas a `§3` chip counts the rules of an entity and a `§` marks each field a rule names. Search
+  and the command palette find rules by id, kind, statement and tag.
 - Rules are checked against the model on every load: an unknown entity, field, tag or option, a
   state that cannot be reached, cases that overlap or leave a gap, a line that cannot be read. The
-  status bar counts the issues and lists them when hovered.
+  left panel lists the issues, **N** / **Shift+N** step through them, and the status bar counts
+  them.
 - Renaming an entity or a field in the app rewrites the rule lines that name it. Deleting one
   leaves its rules in the file, where they are reported until they are changed. Rules themselves are
   written in the file, not in the app.
 
 [docs/rules.md](docs/rules.md) is the reference: every line, every check, and how to write a good
 statement. *Load example* shows rules on the commerce model.
+
+### For scripts and coding agents
+
+The same checks run without a window. A coding agent reads the rules before it implements, cites
+them in what it writes, and a check says when model, rules and code have drifted apart:
+
+```sh
+ernuance context schema.mmd                  # the map: every entity and every rule in a line
+ernuance context schema.mmd ORDER PAYMENT    # these entities, every rule that reaches them, their neighbours
+ernuance check schema.mmd --deny-warnings    # FILE:LINE: error[code]: message; exit status 1 on findings
+ernuance trace schema.mmd --in src --strict  # which code cites which rule, and what nothing cites
+ernuance trace schema.mmd --since main       # the rules that changed since main, with the code citing them
+ernuance export schema.mmd --format md       # the rulebook as Markdown; without --format, the model as JSON
+ernuance guide                               # the reference, ending with the loop for coding agents
+```
+
+Code cites a rule in a comment: `-- rule:refund_cap` in the migration, `// rule:refund_cap` in the
+code that enforces it and in its test. Every command takes `-o FILE` and then writes UTF-8 itself;
+prefer it to `>` in Windows PowerShell, which re-encodes what a program prints.
 
 ## Diff mode
 
@@ -295,12 +331,12 @@ the lines an edit is about are rewritten, and ⌘Z / ⌘⇧Z undo and redo.
 | Shift+F | show / hide fields everywhere (each box keeps its own state for when they come back) |
 | G / Shift+G | collapse / expand all groups |
 | `.` or Z, 0 | center the selection, fit everything |
-| ⌘K / Ctrl+K | command palette: type ahead over commands, settings and entities; Space toggles settings, Enter runs |
-| `/` or ⌘F | search entities and field names; Enter jumps to the first match |
+| ⌘K / Ctrl+K | command palette: type ahead over commands, settings, entities and rules; Space toggles settings, Enter runs |
+| `/` or ⌘F | search entities, field names and rules; Enter jumps to the first match |
 | D | show / hide descriptions in boxes (only when zoomed in) |
 | P | hide / show both side panels |
 | L | re-layout from scratch |
-| N / Shift+N | diff mode: next / previous change · roadmap: next / previous issue |
+| N / Shift+N | diff mode: next / previous change · roadmap, rules: next / previous issue |
 | O | roadmap: highlight open tickets |
 | W | roadmap: will do in the selected milestone |
 | Shift-drag / Alt-drag | roadmap: add a dependency / a conflict · ER: Shift adds a relationship |
@@ -330,6 +366,8 @@ Code layout: `mermaid.rs` (parser) → `model.rs` → `grouping.rs` → `scene.r
 geometry, visible edges) using `layout.rs` (box-aware force layout, overlap removal, compaction)
 → `canvas.rs` (painting) and `app.rs` (panels, input). Diff mode: `cli.rs` (arguments) and
 `vcs.rs` (reading git via gix) feed `diff.rs`, which merges two parsed diagrams and marks changes.
+Business rules: `rules.rs` (the rule lines, the checks, which rule reaches what) and `decision.rs`
+(decision tables); `export.rs` and `trace.rs` print for the commands without a window.
 
 ## License
 
