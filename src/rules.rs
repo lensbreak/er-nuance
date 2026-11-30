@@ -727,8 +727,9 @@ pub(crate) fn mentions(text: &str, d: &Diagram) -> Vec<Mention> {
 /// Backticked text in a statement that is no mention but looks like a slip of one: what stands
 /// where the entity would be is the alias of an entity, or close to an entity id. Each as (the
 /// text as written, the part that should name an entity). Text with a dot is read as
-/// `ENTITY.field`. A single word counts only when it is written like the id it resembles: next
-/// to an entity `REFUND`, `REFUNDS` is a slip and the status `refunded` is code.
+/// `ENTITY.field`. A single word counts only when it is one slip away from an id and written
+/// like it: next to an entity `REFUND`, `REFUNDS` is a slip, and the status values `refunded`
+/// and `REFUNDED` are code.
 fn near_mentions<'a>(text: &'a str, d: &Diagram) -> Vec<(&'a str, String)> {
     let word = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || "_-.".contains(c));
     let shouts = |s: &str| !s.chars().any(char::is_lowercase);
@@ -747,10 +748,13 @@ fn near_mentions<'a>(text: &'a str, d: &Diagram) -> Vec<(&'a str, String)> {
                 return None;
             }
             let alias = d.entities.iter().any(|e| e.label.as_deref() == Some(entity.as_str()));
-            // An id of one or two letters is close to every short word.
-            let close = closest(&entity, ids()).is_some_and(|id| {
-                (id.chars().count() > 3 || id.eq_ignore_ascii_case(&entity)) && (dotted || shouts(&entity) == shouts(id))
-            });
+            // An id of a few letters is close to every short word, so it has to be longer.
+            let long = |id: &str| id.chars().count() > 3;
+            let one_slip = |id: &str| distance(&id.to_lowercase(), &entity.to_lowercase()) <= 1;
+            let close = match dotted {
+                true => closest(&entity, ids()).is_some_and(long),
+                false => ids().any(|id| long(id) && shouts(id) == shouts(&entity) && one_slip(id)),
+            };
             (alias || close).then_some((code, entity))
         })
         .collect()
@@ -967,7 +971,8 @@ pub(crate) fn fold(lines: Vec<(usize, Directive)>, d: &Diagram) -> Rules {
         for tag in &after {
             found(SuspectTag, line, about, format!("`#{tag}` stands after the statement, where it is only text: {before}, `...: #{tag} The ...`"));
         }
-        for tag in split_tags(sentence).0.iter().filter(|t| RULE_TAGS.contains(&t.as_str())) {
+        // Unless entities carry a tag of that name: then the statement may well speak of it.
+        for tag in split_tags(sentence).0.iter().filter(|t| RULE_TAGS.contains(&t.as_str()) && !d.tags.contains(t)) {
             found(SuspectTag, line, about, format!("`#{tag}` inside the statement is only text: {before}, `...: #{tag} The ...`"));
         }
         for tag in &tags {
@@ -1582,6 +1587,8 @@ mod tests {
             ("`PAYMNT.amount`", "`PAYMNT` is no entity, so this is taken as code and not as a mention; did you mean `PAYMENT`?"),
             ("`payments.amount`", "`payments` is no entity, so this is taken as code and not as a mention; did you mean `PAYMENT`?"),
             ("`REFUNDS.amount=5`", "`REFUNDS` is no entity, so this is taken as code and not as a mention; did you mean `REFUND`?"),
+            ("`REFUNDS`", "`REFUNDS` is no entity, so this is taken as code and not as a mention; did you mean `REFUND`?"),
+            ("`PAYMNET`", "did you mean `PAYMENT`?"),
             ("`Person`", "not as a mention; `Person` is shown for the entity `p`: use its id"),
         ];
         for (code, part) in slips {
@@ -1591,9 +1598,9 @@ mod tests {
             assert!(found[0].message.ends_with(part) && found[0].message.starts_with(&format!("rule `aaa` has {code} in backticks: ")), "{}", found[0].message);
             assert_eq!(index(&d).reach[0].len(), 1, "it reaches only what it is filed on");
         }
-        // Code: a status next to the entity REFUND, a word next to the short id `p`, a field of
-        // nothing in the model, an expression, an entity that is simply not there.
-        let d = with(&["rule aaa invariant on REFUND: Not `refunded`, `q`, `auth.uid`, `a + b`, `psp_reference` or `INVOICE`."]);
+        // Code: status values next to the entity REFUND, a word next to the short id `p`, a
+        // field of nothing in the model, an expression, an entity that is simply not there.
+        let d = with(&["rule aaa invariant on REFUND: Not `refunded`, `REFUNDED`, `refund`, `q`, `auth.uid`, `a + b`, `psp_reference` or `INVOICE`."]);
         assert_eq!(codes(&d), [] as [&str; 0], "{:?}", check(&d));
         // The field of a target that is not there is reported once, as the target.
         let d = with(&["rule aaa invariant on PAYMENT.amout: `PAYMENT.amout` is positive."]);
@@ -1622,6 +1629,9 @@ mod tests {
         let d = with(&["rule aaa invariant on REFUND: #draft #finance #untraced Rows tagged #ledger are kept."]);
         assert_eq!(codes(&d), [] as [&str; 0], "{:?}", check(&d));
         assert_eq!(d.rules.rules[0].tags, ["draft", "finance", "untraced"]);
+        // A model whose entities carry `#draft`: a statement may speak of that tag.
+        let d = parse(&format!("{MODEL}    %% describe REFUND: #draft Not final.\n    %% rule aaa invariant on #draft: Rows tagged #draft are hidden.\n"));
+        assert_eq!(codes(&d), [] as [&str; 0], "{:?}", check(&d));
         // Before the colon a tag is neither a target nor a tag of the rule.
         for head in ["on PAYMENT.amount #draft", "on #ledger #draft"] {
             let found = check(&with(&[&format!("rule aaa invariant {head}: A.")]));

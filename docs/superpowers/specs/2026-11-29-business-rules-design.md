@@ -146,8 +146,9 @@ without `on`, `->` for `-->`, spaces or `==` in a condition, `else` for `otherwi
 - `value-conflict`: two derivation or decision rules determine the same field.
 - `wrapped-line`: a statement without closing punctuation, i.e. wrapped onto a second line and lost.
 - `stale-mention`: a backticked `ENTITY.field` whose field is gone, or backticked text that is a
-  near-miss of an entity (an alias; a dotted name close to an id; a single word close to an id and
-  written like it, so `REFUNDS` next to `REFUND` but not the status `refunded`).
+  near-miss of an entity (an alias; a dotted name close to an id; a single word one slip away from
+  an id and written like it, so `REFUNDS` next to `REFUND`, but not the status values `refunded`
+  or `REFUNDED`).
 - `suspect-tag`: a tag that does not do what it seems to: after or inside the statement, a
   near-miss of `#draft` or `#untraced`, or the reserved `#first-match`.
 - One cause gives one finding where the checker can tell: a table with a `case` line that cannot
