@@ -1631,6 +1631,40 @@ mod tests {
     }
 
     #[test]
+    fn two_thousand_rules_on_four_hundred_entities_are_read_and_checked_quickly() {
+        let mut src = String::from("erDiagram\n");
+        for e in 0..400 {
+            src += &format!("    %% describe E{e}: #t{} An entity.\n", e % 10);
+            src += &format!("    E{e} {{\n        int id PK\n        string status \"open | done\"\n        int points\n    }}\n");
+            if e > 0 {
+                src += &format!("    E{} ||--o{{ E{e} : has\n", e / 2);
+            }
+        }
+        for r in 0..2000 {
+            let e = r % 400;
+            src += &match r % 5 {
+                0 => format!("    %% rule on_tag_{r} transition on #t{}: Rows of kind {r} are never deleted.\n", r % 10),
+                1 => format!("    %% rule inv_{r} invariant on E{e}.points: The points of `E{e}` are never negative, see `E{}.status=open`.\n    %% rule inv_{r} why: Reason {r}.\n", (e + 1) % 400),
+                // One table per entity: a field has one decision.
+                2 => format!("    %% rule dec_{r} decision on E{}.status, E{}.points: The status follows from the points.\n    %% rule dec_{r} case: points<10 => status=open\n    %% rule dec_{r} case: points>=10 => status=done\n", r / 5, r / 5),
+                3 => format!("    %% rule def_{r} definition: Term {r} means something.\n"),
+                _ => format!("    %% rule acc_{r} access on E{e}: Only owners read `E{e}`.\n"),
+            };
+        }
+        let t = std::time::Instant::now();
+        let d = parse(&src);
+        let ix = index(&d);
+        let found = check(&d);
+        let elapsed = t.elapsed();
+        assert!(found.is_empty(), "{:?}", &found[..found.len().min(3)]);
+        assert_eq!((d.rules.rules.len(), ix.reach.len()), (2000, 2000));
+        // A tag carried by 40 entities: each of its 40 rules reaches them all.
+        assert_eq!(ix.reach[0].len(), 40);
+        eprintln!("2000 rules on 400 entities: read, indexed and checked in {elapsed:?}");
+        assert!(elapsed.as_secs_f32() < 5.0, "{elapsed:?}");
+    }
+
+    #[test]
     fn distance_counts_edits() {
         assert_eq!(distance("kitten", "sitting"), 3);
         assert_eq!(distance("", "abc"), 3);

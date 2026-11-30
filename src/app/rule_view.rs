@@ -96,7 +96,10 @@ pub(super) fn rules_panel(ui: &mut egui::Ui, scene: &Scene, selected: Option<usi
     for (r, rule) in rules.iter().enumerate() {
         let on = selected == Some(r);
         let text = format!("{}  {}", rule.id, rule.kind.name());
-        let resp = ui.selectable_label(on, text).on_hover_text(format!("{}\n\nclick: outline what it reaches · double-click: open only its groups", rule.text));
+        // The tooltip is put together only when it is shown: there may be thousands of rules.
+        let resp = ui.selectable_label(on, text).on_hover_ui(|ui| {
+            ui.label(format!("{}\n\nclick: outline what it reaches · double-click: open only its groups", rule.text));
+        });
         if resp.double_clicked() {
             actions.push(Action::FocusRule(r));
         } else if resp.clicked() {
