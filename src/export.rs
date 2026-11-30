@@ -17,7 +17,7 @@ pub const GUIDE: &str = include_str!("../docs/rules.md");
 
 /// The version of the JSON printed here. It goes up when a field goes away or changes its
 /// meaning, not when one is added.
-const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 1;
 
 /// The code of a warning of the parser, which is about the diagram and not about a rule.
 const DIAGRAM: &str = "diagram";
@@ -136,7 +136,7 @@ impl Report {
 }
 
 /// `1 rule`, `3 rules`, `2 entities`.
-fn counted(n: usize, what: &str) -> String {
+pub(crate) fn counted(n: usize, what: &str) -> String {
     match what.strip_suffix('y') {
         _ if n == 1 => format!("1 {what}"),
         Some(stem) => format!("{n} {stem}ies"),
@@ -144,10 +144,21 @@ fn counted(n: usize, what: &str) -> String {
     }
 }
 
+/// A path as it was given, with `/` on every system and without a leading `./`: what is printed
+/// is the same everywhere.
+pub(crate) fn shown(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy();
+    let text = if cfg!(windows) { text.replace('\\', "/") } else { text.into_owned() };
+    match text.strip_prefix("./") {
+        Some(rest) if !rest.is_empty() => rest.to_owned(),
+        _ => text,
+    }
+}
+
 /// Indented JSON that ends in a newline, with every character outside ASCII written as `\uXXXX`.
 /// Such characters occur inside strings only, where the escape means the same; a shell that
 /// re-encodes what a program prints (Windows PowerShell does) cannot damage the output then.
-fn to_json(value: &impl Serialize) -> String {
+pub(crate) fn to_json(value: &impl Serialize) -> String {
     let json = serde_json::to_string_pretty(value).expect("plain data");
     let mut out = String::with_capacity(json.len() + 1);
     for c in json.chars() {

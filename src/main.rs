@@ -27,6 +27,8 @@ mod rules;
 mod scene;
 mod source;
 mod timeline;
+#[cfg(not(target_arch = "wasm32"))]
+mod trace;
 mod vcs;
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -1,0 +1,509 @@
+//! Tracing business rules to the code that implements them. Code cites a rule as `rule:<id>` in
+//! a comment: in the migration, in the code that enforces it, in its test. This module reads the
+//! files under some folders and says which rules nothing cites and which citations name no rule.
+//! Given a git revision it also lists the rules that differ since then with the places that cite
+//! them: the code to look at again.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+use crate::diff::{self, Status};
+use crate::export::{VERSION, counted, shown, to_json};
+use crate::model::Diagram;
+use crate::rules::{self, Kind, Rule};
+use crate::vcs::{self, Rev};
+
+/// Folders that hold what was built or fetched, not what was written.
+const BUILT: [&str; 4] = ["node_modules", "target", "dist", "build"];
+
+/// Prose: writing about a rule is not implementing it. The diagram itself is of this kind.
+const PROSE: [&str; 5] = ["md", "markdown", "mdx", "mmd", "mermaid"];
+
+/// Larger files are not read: they are data, or were generated.
+const MAX_BYTES: u64 = 1 << 20;
+
+/// What `ernuance trace` is asked.
+pub struct Request<'a> {
+    /// Folders and files to read. None: the current folder.
+    pub roots: &'a [PathBuf],
+    /// What stands in front of the id of a rule in code: `rule:`.
+    pub marker: &'a str,
+    /// A git revision: also list the rules that differ since then.
+    pub since: Option<&'a str>,
+    /// A rule that nothing cites is an error, not a warning.
+    pub strict: bool,
+}
+
+/// A line of a file. The file is as printed: under its root as given, with `/`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+struct Place {
+    file: String,
+    /// 1-based.
+    line: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct Traced {
+    id: String,
+    kind: &'static str,
+    /// 1-based, in the diagram.
+    line: usize,
+    /// Needs no citation: a definition, or tagged `#untraced` or `#draft`.
+    exempt: bool,
+    places: Vec<Place>,
+}
+
+/// A citation of a rule that does not exist.
+#[derive(Debug, Serialize)]
+struct Unknown {
+    id: String,
+    file: String,
+    line: usize,
+    message: String,
+}
+
+#[derive(Debug, Serialize)]
+struct Since {
+    revision: String,
+    changes: Vec<Changed>,
+}
+
+/// A rule that differs since a revision.
+#[derive(Debug, Serialize)]
+struct Changed {
+    id: String,
+    /// `added`, `changed` or `removed`.
+    status: &'static str,
+    /// Which parts of it changed.
+    what: Option<String>,
+    /// 1-based, in the diagram as it is now. None for a rule that is gone.
+    line: Option<usize>,
+    places: Vec<Place>,
+}
+
+/// What a trace found: where each rule is cited, and which citations name no rule.
+#[derive(Debug, Serialize)]
+pub struct Trace {
+    version: u32,
+    file: String,
+    marker: String,
+    roots: Vec<String>,
+    /// How many files were read.
+    files: usize,
+    /// How many files and folders could not be read, or were too large to be.
+    skipped: usize,
+    rules: Vec<Traced>,
+    unknown: Vec<Unknown>,
+    since: Option<Since>,
+    #[serde(skip)]
+    strict: bool,
+}
+
+/// Whether a rule needs no citation: a definition enforces nothing, and `#untraced` and `#draft`
+/// say so themselves.
+fn exempt(rule: &Rule) -> bool {
+    rule.kind == Kind::Definition || rule.tags.iter().any(|t| t == "untraced" || t == "draft")
+}
+
+/// The citations in `text`: the 1-based line and the word after each `marker`. A marker inside a
+/// word (`overrule:x`) and a marker without a word after it (`rule:${id}`) cite nothing. The word
+/// is as long as it can be: `rule:refund_cap_frozen` cites `refund_cap_frozen`, not `refund_cap`.
+fn citations<'a>(text: &'a str, marker: &str) -> Vec<(usize, &'a str)> {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let (mut out, mut line, mut counted_to) = (Vec::new(), 1, 0);
+    for (at, _) in text.match_indices(marker) {
+        let rest = &text[at + marker.len()..];
+        let id = &rest[..rest.find(|c| !word(c)).unwrap_or(rest.len())];
+        let inside_a_word = marker.starts_with(word) && text[..at].ends_with(word);
+        if id.is_empty() || inside_a_word {
+            continue;
+        }
+        line += text[counted_to..at].matches('\n').count();
+        counted_to = at;
+        out.push((line, id));
+    }
+    out
+}
+
+/// What reading the folders gave.
+#[derive(Debug, Default)]
+struct Found {
+    /// (the id cited, where), in the order of file and line.
+    citations: Vec<(String, Place)>,
+    files: usize,
+    skipped: usize,
+}
+
+/// Reads one file for citations. Prose is not read, nor the diagram itself, nor what is not
+/// UTF-8 text; a file that is too large or cannot be read counts as skipped.
+fn read_file(path: &Path, model: Option<&Path>, marker: &str, found: &mut Found) {
+    let extension = path.extension().and_then(|e| e.to_str());
+    let prose = extension.is_some_and(|e| PROSE.iter().any(|p| e.eq_ignore_ascii_case(p)));
+    let same_name = model.is_some_and(|m| m.file_name() == path.file_name());
+    if prose || (same_name && path.canonicalize().ok().as_deref() == model) {
+        return;
+    }
+    let small = std::fs::metadata(path).is_ok_and(|m| m.len() <= MAX_BYTES);
+    let Some(bytes) = small.then(|| std::fs::read(path).ok()).flatten() else {
+        found.skipped += 1;
+        return;
+    };
+    let Ok(text) = String::from_utf8(bytes) else { return };
+    found.files += 1;
+    let file = shown(path);
+    let cited = citations(&text, marker).into_iter();
+    found.citations.extend(cited.map(|(line, id)| (id.to_owned(), Place { file: file.clone(), line })));
+}
+
+/// Reads every file under `roots`. Left out: hidden folders, folders of built or fetched things
+/// (`node_modules`, `target`, `dist`, `build`), symbolic links, and what [`read_file`] leaves out.
+/// A root is read whatever its name; a root given twice or inside another one is read once.
+fn read_roots(roots: &[PathBuf], model: &Path, marker: &str) -> Result<Found, String> {
+    let canonical = |p: &PathBuf| p.canonicalize().map_err(|e| format!("cannot read {}: {e}", p.display()));
+    let resolved: Vec<PathBuf> = roots.iter().map(canonical).collect::<Result<_, _>>()?;
+    let model = model.canonicalize().ok();
+    let mut found = Found::default();
+    for (i, root) in roots.iter().enumerate() {
+        let covers = |j: usize| j != i && resolved[i].starts_with(&resolved[j]) && (resolved[i] != resolved[j] || j < i);
+        if (0..roots.len()).any(covers) {
+            continue;
+        }
+        // Not recursive: a tree can be deeper than the stack.
+        let mut todo = vec![root.clone()];
+        while let Some(path) = todo.pop() {
+            if !path.is_dir() {
+                read_file(&path, model.as_deref(), marker, &mut found);
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&path) else {
+                found.skipped += 1;
+                continue;
+            };
+            for entry in entries {
+                let Ok((entry, kind)) = entry.and_then(|e| e.file_type().map(|kind| (e, kind))) else {
+                    found.skipped += 1;
+                    continue;
+                };
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                let left_out = kind.is_dir() && (name.starts_with('.') || BUILT.contains(&name.as_ref()));
+                if !(kind.is_symlink() || left_out) {
+                    todo.push(entry.path());
+                }
+            }
+        }
+    }
+    found.citations.sort_by(|(_, a), (_, b)| (&a.file, a.line).cmp(&(&b.file, b.line)));
+    Ok(found)
+}
+
+/// Traces the rules of `d`, the diagram in the file `model`, to the files the request names.
+pub fn trace(model: &Path, d: &Diagram, request: &Request) -> Result<Trace, String> {
+    if request.marker.is_empty() {
+        return Err("--marker needs a text, such as `rule:`".into());
+    }
+    let here = [PathBuf::from(".")];
+    let roots = if request.roots.is_empty() { &here[..] } else { request.roots };
+    let found = read_roots(roots, model, request.marker)?;
+    let mut places: BTreeMap<&str, Vec<Place>> = BTreeMap::new();
+    for (id, place) in &found.citations {
+        places.entry(id).or_default().push(place.clone());
+    }
+    let cited = |id: &str| places.get(id).cloned().unwrap_or_default();
+    let rules = d.rules.rules.iter().map(|r| Traced { id: r.id.clone(), kind: r.kind.name(), line: r.line + 1, exempt: exempt(r), places: cited(&r.id) });
+    let ids: HashSet<&str> = d.rules.rules.iter().map(|r| r.id.as_str()).collect();
+    let unknown = found.citations.iter().filter(|(id, _)| !ids.contains(id.as_str())).map(|(id, place)| Unknown {
+        id: id.clone(),
+        file: place.file.clone(),
+        line: place.line,
+        message: format!("`{}{id}` names no rule{}", request.marker, rules::hint(id, d.rules.rules.iter().map(|r| r.id.as_str()))),
+    });
+    let since = match request.since {
+        None => None,
+        Some(revision) => {
+            let no_repository = || format!("{} is not in a git repository, so there is no `{revision}` to compare with", shown(model));
+            let git = vcs::locate(model).ok_or_else(no_repository)?;
+            vcs::verify(&git, revision)?;
+            // Where the file did not exist yet, every rule is new.
+            let then = vcs::read(&git, &Rev::Commit(revision.to_owned()))?;
+            let then = then.map(|text| crate::mermaid::parse_any(&text)).unwrap_or_default();
+            let (all, marks) = diff::rule_changes(&then.rules, &d.rules);
+            let differing = all.iter().zip(&marks).filter(|(_, mark)| mark.status.differs());
+            let changes = differing.map(|(rule, mark)| Changed {
+                id: rule.id.clone(),
+                status: match mark.status {
+                    Status::Added => "added",
+                    Status::Removed => "removed",
+                    _ => "changed",
+                },
+                what: mark.note.clone(),
+                line: (mark.status != Status::Removed).then_some(rule.line + 1),
+                places: cited(&rule.id),
+            });
+            Some(Since { revision: revision.to_owned(), changes: changes.collect() })
+        }
+    };
+    Ok(Trace {
+        version: VERSION,
+        file: shown(model),
+        marker: request.marker.to_owned(),
+        roots: roots.iter().map(|r| shown(r)).collect(),
+        files: found.files,
+        skipped: found.skipped,
+        rules: rules.collect(),
+        unknown: unknown.collect(),
+        since,
+        strict: request.strict,
+    })
+}
+
+/// `a.ts:3, b.sql:10`.
+fn listed(places: &[Place]) -> String {
+    places.iter().map(|p| format!("{}:{}", p.file, p.line)).collect::<Vec<_>>().join(", ")
+}
+
+impl Trace {
+    /// The rules that should be cited and are not.
+    fn untraced(&self) -> impl Iterator<Item = &Traced> {
+        self.rules.iter().filter(|r| !r.exempt && r.places.is_empty())
+    }
+
+    /// Whether the trace fails: a citation names no rule, or, when strict, nothing cites a rule.
+    pub fn failed(&self) -> bool {
+        !self.unknown.is_empty() || (self.strict && self.untraced().next().is_some())
+    }
+
+    /// `FILE:LINE: severity[code]: message` per problem, a note per rule that differs since the
+    /// revision, then a line that sums up.
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        for u in &self.unknown {
+            let _ = writeln!(out, "{}:{}: error[unknown-marker]: {}", u.file, u.line, u.message);
+        }
+        let (level, under) = (if self.strict { "error" } else { "warning" }, self.roots.join(", "));
+        for r in self.untraced() {
+            let _ = writeln!(out, "{}:{}: {level}[untraced]: rule `{}` is not cited as `{}{}` under {under}", self.file, r.line, r.id, self.marker, r.id);
+        }
+        for (c, revision) in self.since.iter().flat_map(|s| s.changes.iter().map(move |c| (c, &s.revision))) {
+            let at = c.line.map(|l| format!(":{l}")).unwrap_or_default();
+            let what = match (c.status, &c.what) {
+                ("added", _) => format!("is new since {revision}"),
+                ("removed", _) => format!("is gone since {revision}"),
+                (_, Some(what)) => format!("changed since {revision} ({what})"),
+                (_, None) => format!("changed since {revision}"),
+            };
+            let cited = match (c.status, c.places.is_empty()) {
+                (_, true) => "nothing cites it".to_owned(),
+                ("removed", false) => format!("still cited in {}", listed(&c.places)),
+                (_, false) => format!("look again at {}", listed(&c.places)),
+            };
+            let _ = writeln!(out, "{}{at}: note[{}]: rule `{}` {what}: {cited}", self.file, c.status, c.id);
+        }
+        let due = self.rules.iter().filter(|r| !r.exempt).count();
+        let (cited, exempt) = (due - self.untraced().count(), self.rules.len() - due);
+        let _ = write!(out, "{}: {cited} of {} cited in {} under {under}", self.file, counted(due, "rule"), counted(self.files, "file"));
+        if exempt > 0 {
+            let _ = write!(out, "; {exempt} need{} no citation", if exempt == 1 { "s" } else { "" });
+        }
+        if !self.unknown.is_empty() {
+            let _ = write!(out, "; {}", counted(self.unknown.len(), "unknown marker"));
+        }
+        if self.skipped > 0 {
+            let _ = write!(out, "; {} not read", counted(self.skipped, "file"));
+        }
+        out.push('\n');
+        out
+    }
+
+    pub fn json(&self) -> String {
+        to_json(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mermaid::parse_any;
+    use crate::vcs::tests::Fixture;
+
+    const MODEL: &str = "erDiagram
+    PAYMENT {
+        decimal amount
+    }
+    %% rule refund_cap invariant on PAYMENT.amount: The refunds of a payment never exceed it.
+    %% rule refund_cap_frozen transition on PAYMENT: A captured payment keeps its amount.
+    %% rule money_terms definition: An amount is in the currency of its payment.
+    %% rule later_rule invariant on PAYMENT: #draft Something to be decided.
+    %% rule by_hand reaction on PAYMENT: #untraced Finance reviews large refunds.
+";
+
+    #[test]
+    fn a_citation_is_the_marker_and_the_longest_word_after_it() {
+        let text = "-- rule:refund_cap\n// rule:refund_cap_frozen, and overrule:refund_cap\r\n# rule:${id} rule: x rule:refund_cap.\n(rule:one)(rule:Two)";
+        assert_eq!(citations(text, "rule:"), [(1, "refund_cap"), (2, "refund_cap_frozen"), (3, "refund_cap"), (4, "one"), (4, "Two")]);
+        // Another marker; one that does not start with a letter can follow anything.
+        assert_eq!(citations("@implements refund_cap\nx@implements y", "@implements "), [(1, "refund_cap"), (2, "y")]);
+        assert_eq!(citations("nothing here", "rule:"), []);
+    }
+
+    /// A project: the diagram, code that cites its rules, and what is not read.
+    fn project() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |rel: &str, bytes: &[u8]| {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        };
+        write("docs/model.mmd", MODEL.as_bytes());
+        write("src/db/001.sql", b"-- rule:refund_cap\ncreate table payment ();\n-- rule:refund_cap_frozen\n");
+        write("src/refund.ts", b"// rule:refund_cap\n\n// rule:refund_cup\n");
+        write("tests/refund.test.ts", b"it(\"caps refunds\", () => {}); // rule:refund_cap\n");
+        // Prose, fetched code, a hidden folder, a file that is not UTF-8, a file too large to read.
+        write("src/README.md", b"rule:in_prose\n");
+        write("src/node_modules/x/index.js", b"// rule:not_ours\n");
+        write("src/.cache/y.js", b"// rule:hidden\n");
+        write("src/latin1.txt", b"rule:in_latin1 \xe4\n");
+        write("src/big.sql", &vec![b' '; MAX_BYTES as usize + 1]);
+        dir
+    }
+
+    fn run(dir: &Path, roots: &[&str], strict: bool) -> Trace {
+        let roots: Vec<PathBuf> = roots.iter().map(|r| dir.join(r)).collect();
+        let request = Request { roots: &roots, marker: "rule:", since: None, strict };
+        trace(&dir.join("docs/model.mmd"), &parse_any(MODEL), &request).unwrap()
+    }
+
+    /// The report with the folder of the project taken out of every path.
+    fn text(dir: &Path, t: &Trace) -> String {
+        t.text().replace(&format!("{}/", shown(dir)), "")
+    }
+
+    #[test]
+    fn a_trace_says_where_rules_are_cited_and_which_citations_name_no_rule() {
+        let dir = project();
+        let t = run(dir.path(), &["src"], false);
+        assert_eq!(
+            text(dir.path(), &t),
+            "src/refund.ts:3: error[unknown-marker]: `rule:refund_cup` names no rule; did you mean `refund_cap`?\n\
+             docs/model.mmd: 2 of 2 rules cited in 2 files under src; 3 need no citation; 1 unknown marker; 1 file not read\n"
+        );
+        assert!(t.failed());
+        let v: serde_json::Value = serde_json::from_str(&t.json()).unwrap();
+        assert_eq!((v["version"].as_u64(), v["marker"].as_str(), v["files"].as_u64(), v["skipped"].as_u64()), (Some(1), Some("rule:"), Some(2), Some(1)));
+        let places = |rule: usize| -> Vec<String> {
+            let places = v["rules"][rule]["places"].as_array().unwrap().iter();
+            places.map(|p| format!("{}:{}", p["file"].as_str().unwrap().rsplit_once("/src/").unwrap().1, p["line"])).collect()
+        };
+        assert_eq!((v["rules"][0]["id"].as_str(), places(0)), (Some("refund_cap"), vec!["db/001.sql:1".to_owned(), "refund.ts:1".to_owned()]));
+        assert_eq!(places(1), ["db/001.sql:3"], "the longer id is another rule");
+        assert_eq!((v["rules"][2]["exempt"].as_bool(), v["rules"][0]["exempt"].as_bool()), (Some(true), Some(false)));
+        assert_eq!((v["unknown"][0]["id"].as_str(), v["unknown"][0]["line"].as_u64()), (Some("refund_cup"), Some(3)));
+        assert!(v["since"].is_null() && v.get("strict").is_none());
+    }
+
+    #[test]
+    fn a_rule_that_nothing_cites_is_a_warning_and_an_error_when_strict() {
+        let dir = project();
+        let lenient = run(dir.path(), &["tests"], false);
+        assert_eq!(
+            text(dir.path(), &lenient),
+            "docs/model.mmd:6: warning[untraced]: rule `refund_cap_frozen` is not cited as `rule:refund_cap_frozen` under tests\n\
+             docs/model.mmd: 1 of 2 rules cited in 1 file under tests; 3 need no citation\n"
+        );
+        assert!(!lenient.failed());
+        let strict = run(dir.path(), &["tests"], true);
+        assert!(text(dir.path(), &strict).starts_with("docs/model.mmd:6: error[untraced]: "));
+        assert!(strict.failed());
+        // A definition, a draft and a rule that says it is not traced are never missed.
+        assert!(!text(dir.path(), &strict).contains("money_terms") && !text(dir.path(), &strict).contains("later_rule"));
+    }
+
+    #[test]
+    fn roots_are_read_once_and_a_root_may_be_a_file() {
+        let dir = project();
+        let once = text(dir.path(), &run(dir.path(), &["src"], false));
+        let again = run(dir.path(), &["src", "src/db", "src"], false);
+        assert_eq!(text(dir.path(), &again).lines().next(), once.lines().next());
+        assert_eq!(again.rules[0].places.len(), 2, "each place once");
+        let file = run(dir.path(), &["src/db/001.sql", "tests"], false);
+        assert_eq!(text(dir.path(), &file), "docs/model.mmd: 2 of 2 rules cited in 2 files under src/db/001.sql, tests; 3 need no citation\n");
+        // A root is read whatever its name; a root that is not there is a mistake of the caller.
+        let hidden = run(dir.path(), &["src/.cache"], false);
+        assert_eq!(hidden.unknown[0].id, "hidden");
+        let roots = [dir.path().join("nowhere")];
+        let request = Request { roots: &roots, marker: "rule:", since: None, strict: false };
+        let missing = trace(&dir.path().join("docs/model.mmd"), &parse_any(MODEL), &request).unwrap_err();
+        assert!(missing.starts_with("cannot read "), "{missing}");
+        let request = Request { roots: &roots, marker: "", since: None, strict: false };
+        assert!(trace(&dir.path().join("docs/model.mmd"), &parse_any(MODEL), &request).unwrap_err().contains("--marker"));
+    }
+
+    #[test]
+    fn the_diagram_cites_nothing_whatever_its_name() {
+        // A rule may refer to another as `rule:<id>` in its text: that is not an implementation.
+        let dir = tempfile::tempdir().unwrap();
+        let model = format!("{MODEL}    %% rule refund_cap why: See rule:money_terms.\n");
+        std::fs::write(dir.path().join("schema.txt"), &model).unwrap();
+        std::fs::write(dir.path().join("a.sql"), "-- rule:refund_cap\n").unwrap();
+        let roots = [dir.path().to_owned()];
+        let request = Request { roots: &roots, marker: "rule:", since: None, strict: false };
+        let t = trace(&dir.path().join("schema.txt"), &parse_any(&model), &request).unwrap();
+        assert_eq!((t.files, t.rules[2].id.as_str(), t.rules[2].places.len()), (1, "money_terms", 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symbolic_links_are_not_followed() {
+        let dir = project();
+        std::os::unix::fs::symlink(dir.path().join("src"), dir.path().join("tests/link")).unwrap();
+        let t = run(dir.path(), &["tests"], false);
+        assert_eq!((t.files, t.unknown.len()), (1, 0));
+    }
+
+    #[test]
+    fn since_lists_the_rules_that_differ_with_the_places_that_cite_them() {
+        let f = Fixture::new();
+        f.commit("notes.txt", "nothing yet", "zero");
+        f.git(&["tag", "v0"]);
+        f.commit("model.mmd", MODEL, "one");
+        f.git(&["tag", "v1"]);
+        let frozen = "    %% rule refund_cap_frozen transition on PAYMENT: A captured payment keeps its amount.\n";
+        let now = MODEL.replace("never exceed it.", "never exceed it, fees included.").replace(frozen, "")
+            + "    %% rule gift_cap invariant on PAYMENT: A gift card pays at most its balance.\n";
+        f.write("model.mmd", &now);
+        f.write("src/a.sql", "-- rule:refund_cap\n-- rule:refund_cap_frozen\n");
+        let (model, roots) = (f.dir.path().join("model.mmd"), [f.dir.path().join("src")]);
+        let since = |revision: &'static str| {
+            let request = Request { roots: &roots, marker: "rule:", since: Some(revision), strict: false };
+            trace(&model, &parse_any(&now), &request)
+        };
+        assert_eq!(
+            text(f.dir.path(), &since("v1").unwrap()),
+            "src/a.sql:2: error[unknown-marker]: `rule:refund_cap_frozen` names no rule\n\
+             model.mmd:9: warning[untraced]: rule `gift_cap` is not cited as `rule:gift_cap` under src\n\
+             model.mmd:5: note[changed]: rule `refund_cap` changed since v1 (statement): look again at src/a.sql:1\n\
+             model.mmd:9: note[added]: rule `gift_cap` is new since v1: nothing cites it\n\
+             model.mmd: note[removed]: rule `refund_cap_frozen` is gone since v1: still cited in src/a.sql:2\n\
+             model.mmd: 1 of 2 rules cited in 1 file under src; 3 need no citation; 1 unknown marker\n"
+        );
+        let v: serde_json::Value = serde_json::from_str(&since("v1").unwrap().json()).unwrap();
+        assert_eq!(v["since"]["revision"], "v1");
+        let changed = &v["since"]["changes"][0];
+        assert_eq!((changed["id"].as_str(), changed["status"].as_str(), changed["what"].as_str()), (Some("refund_cap"), Some("changed"), Some("statement")));
+        assert!(v["since"]["changes"][2]["line"].is_null(), "a rule that is gone has no line");
+        // Before the diagram existed every rule is new; a revision that is not there is an error.
+        let all = since("v0").unwrap();
+        let statuses: Vec<&str> = all.since.as_ref().unwrap().changes.iter().map(|c| c.status).collect();
+        assert_eq!(statuses, ["added"; 5]);
+        assert!(since("nope").unwrap_err().contains("unknown revision"));
+        // Outside a repository there is nothing to compare with.
+        let dir = project();
+        let roots = [dir.path().join("src")];
+        let request = Request { roots: &roots, marker: "rule:", since: Some("HEAD"), strict: false };
+        let outside = trace(&dir.path().join("docs/model.mmd"), &parse_any(MODEL), &request).unwrap_err();
+        assert!(outside.contains("is not in a git repository"), "{outside}");
+    }
+}

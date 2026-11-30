@@ -1,5 +1,5 @@
 //! Command line: `ernuance [FILE]` views a diagram, `ernuance diff …` compares two versions of one.
-//! `ernuance check`, `guide`, `export` and `context` print and exit: no window opens.
+//! `ernuance check`, `guide`, `export`, `context` and `trace` print and exit: no window opens.
 
 use std::path::{Path, PathBuf};
 
@@ -105,6 +105,41 @@ enum Command {
         /// This rule, and the entities it names.
         #[arg(long = "rule", value_name = "ID")]
         rules: Vec<String>,
+        /// Write to FILE as UTF-8 instead of printing (Windows PowerShell re-encodes `>`).
+        #[arg(short, long, value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
+    /// Find where code cites the business rules, and what does not match.
+    ///
+    /// Code cites a rule as `rule:<id>` in a comment: in the migration, in the code that
+    /// enforces it, in its test. This reads the files under the given paths and reports
+    ///
+    ///   error[unknown-marker]   a citation that names no rule
+    ///   warning[untraced]       a rule that nothing cites (an error with --strict)
+    ///
+    /// Rules of kind `definition` and rules tagged #untraced or #draft need no citation.
+    /// Not read: hidden folders, node_modules, target, dist, build, symbolic links, Markdown
+    /// and Mermaid files, files over 1 MiB and files that are not UTF-8.
+    /// Exit status: 0, 1 when it reports an error, 2 when something cannot be read.
+    #[command(verbatim_doc_comment)]
+    Trace {
+        /// The diagram (.mmd, or Markdown with ```mermaid blocks).
+        file: PathBuf,
+        /// A folder or file to read; may be given several times [default: the current folder].
+        #[arg(long = "in", value_name = "PATH")]
+        roots: Vec<PathBuf>,
+        /// Also list the rules added, changed or removed since this git revision, with the
+        /// places that cite them: the code to look at again.
+        #[arg(long, value_name = "REV")]
+        since: Option<String>,
+        /// What stands in front of the id of a rule in code.
+        #[arg(long, value_name = "TEXT", default_value = "rule:")]
+        marker: String,
+        /// A rule that nothing cites is an error.
+        #[arg(long)]
+        strict: bool,
+        #[arg(long, value_enum, default_value_t = Format::Text)]
+        format: Format,
         /// Write to FILE as UTF-8 instead of printing (Windows PowerShell re-encodes `>`).
         #[arg(short, long, value_name = "FILE")]
         output: Option<PathBuf>,
@@ -221,6 +256,28 @@ where
             let text = export::context(&name, &d, &selection)?;
             Ok(printed(text, output, false))
         }),
+        Some(Command::Trace {
+            file,
+            roots,
+            since,
+            marker,
+            strict,
+            format,
+            output,
+        }) => load_er(&file).and_then(|(_, d)| {
+            let request = crate::trace::Request {
+                roots: &roots,
+                marker: &marker,
+                since: since.as_deref(),
+                strict,
+            };
+            let trace = crate::trace::trace(&file, &d, &request)?;
+            let text = match format {
+                Format::Text => trace.text(),
+                Format::Json => trace.json(),
+            };
+            Ok(printed(text, output, trace.failed()))
+        }),
     })
 }
 
@@ -247,14 +304,7 @@ fn printed(text: String, to: Option<PathBuf>, failed: bool) -> Launch {
 /// Like the viewer, it reads what is not UTF-8 as well as it can.
 fn load(file: &Path) -> Result<(String, Diagram), String> {
     let text = Side::File(file.to_owned()).read()?.unwrap_or_default();
-    // As given on the command line, with `/` everywhere: output is the same on every system.
-    let name = file.to_string_lossy();
-    let name = if cfg!(windows) {
-        name.replace('\\', "/")
-    } else {
-        name.into_owned()
-    };
-    Ok((name, crate::mermaid::parse_any(&text)))
+    Ok((export::shown(file), crate::mermaid::parse_any(&text)))
 }
 
 fn resolve_diff(file: &Path, second: Option<&str>, staged: bool) -> Result<Launch, String> {
@@ -532,6 +582,32 @@ mod tests {
             let refused = run(&[command, plan.to_str().unwrap()]).unwrap_err();
             assert!(refused.ends_with("plan.mmd is a roadmap: business rules belong in ER diagrams"), "{refused}");
         }
+    }
+
+    #[test]
+    fn trace_fails_on_a_citation_of_no_rule_and_when_strict_on_a_rule_without_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (model, code) = (dir.path().join("m.mmd"), dir.path().join("src"));
+        std::fs::write(&model, RULED).unwrap();
+        std::fs::create_dir(&code).unwrap();
+        let (m, src) = (model.to_str().unwrap(), code.to_str().unwrap());
+        // Nothing cites the rule yet.
+        let p = printed(run(&["trace", m, "--in", src]).unwrap());
+        assert_eq!(p.status, 0);
+        assert!(p.text.contains("m.mmd:6: warning[untraced]: rule `name_set`"), "{}", p.text);
+        assert_eq!(printed(run(&["trace", m, "--in", src, "--strict"]).unwrap()).status, 1);
+        std::fs::write(code.join("a.sql"), "-- rule:name_set\n-- req name_sat\n").unwrap();
+        let p = printed(run(&["trace", m, "--in", src, "--strict"]).unwrap());
+        assert_eq!(p.status, 0);
+        assert!(p.text.contains("m.mmd: 1 of 1 rule cited in 1 file under "), "{}", p.text);
+        // Another marker, as one JSON document.
+        let p = printed(run(&["trace", m, "--in", src, "--marker", "req ", "--format", "json"]).unwrap());
+        let v: serde_json::Value = serde_json::from_str(&p.text).unwrap();
+        assert_eq!((p.status, v["unknown"][0]["id"].as_str()), (1, Some("name_sat")));
+        assert!(v["unknown"][0]["message"].as_str().unwrap().ends_with("did you mean `name_set`?"));
+        // What cannot be read is the exit status 2 of the error path.
+        assert!(run(&["trace", m, "--in", "nowhere"]).unwrap_err().starts_with("cannot read nowhere"));
+        assert!(run(&["trace", m, "--in", src, "--since", "HEAD"]).unwrap_err().contains("not in a git repository"));
     }
 
     #[test]

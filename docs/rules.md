@@ -208,11 +208,15 @@ ernuance guide
 - `export` prints the whole model with its rules as one JSON document (`version`, `entities`,
   `relationships`, `groups`, `rules`, `lifecycles`, `findings`; each rule says what it reaches and
   how: `on`, `mention`, `tag` or `group`), or with `--format md` the rules as a Markdown rulebook.
-- `trace` looks for `rule:<id>` in the files under the given paths (default: the current directory)
-  and reports rules that nothing cites and citations of rules that do not exist. `--since REV` also
-  lists the rules added, changed or removed since that revision with the places that cite them.
-  Hidden and build directories, Markdown and Mermaid files are not searched. Rules of kind
-  `definition` and rules tagged `#untraced` or `#draft` need no citation.
+- `trace` looks for `rule:<id>` in the files under the given paths (default: the current directory).
+  A citation of a rule that does not exist is `error[unknown-marker]`. A rule that nothing cites is
+  `warning[untraced]`, an error with `--strict`. `--since REV` also lists the rules added, changed
+  or removed since that git revision with the places that cite them, as `note[added]`,
+  `note[changed]` and `note[removed]`: the code to look at again. Not searched: hidden folders,
+  `node_modules`, `target`, `dist`, `build`, symbolic links, Markdown and Mermaid files, files over
+  1 MiB and files that are not UTF-8. Rules of kind `definition` and rules tagged `#untraced` or
+  `#draft` need no citation. The id after the marker is read as far as it goes:
+  `rule:refund_cap_frozen` does not cite `refund_cap`.
 
 ## For coding agents
 
