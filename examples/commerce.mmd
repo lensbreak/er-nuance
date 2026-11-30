@@ -26,10 +26,13 @@ erDiagram
     %% describe AUDIT_LOG: #append-only #pii Who did what, and when.
 
     %% Business rules, shown in the details panel of the entities they reach. `ernuance guide` explains these lines.
+    %% rule personal_data definition: Personal data is whatever identifies a person: a name, a postal or e-mail address, a phone number.
     %% rule append_only transition on #append-only: Rows are only inserted, never updated or deleted; a correction is a new row.
     %% rule derived_values transition on #derived: A derived value is written by the system only, never by a user.
-    %% rule pii_erasure reaction on #pii: When a customer asks for erasure, their personal data is anonymised within 30 days; what bookkeeping law requires is kept.
+    %% rule pii_erasure reaction on #pii: #gdpr When a customer asks for erasure, their personal data is anonymised within 30 days; what bookkeeping law requires is kept.
     %% rule pii_erasure why: GDPR article 17; invoices and the addresses on them have to be kept.
+    %% rule pii_erasure why: What counts as personal data is said in rule:personal_data.
+    %% rule catalog_public access on group Catalog: Anyone reads the catalog, signed in or not.
     %% rule order_has_lines invariant on ORDER: An order has at least one `ORDER_LINE`.
     %% rule order_frozen transition on ORDER: Once an order is placed, its lines and amounts never change; corrections are made by return and refund.
     %% rule order_addresses invariant on ORDER.shipping_address_id, ORDER.billing_address_id: Both addresses of an order belong to the customer who placed it (`ADDRESS.customer_id`).
@@ -55,6 +58,8 @@ erDiagram
     %% rule stock_on_hand derivation on STOCK_LEVEL.on_hand: `STOCK_LEVEL.on_hand` is the sum of `STOCK_MOVEMENT.delta` over the movements of that variant in that warehouse.
     %% rule one_default_address invariant on ADDRESS.is_default: A customer has at most one address with `ADDRESS.is_default` set.
     %% rule category_tree invariant on CATEGORY.parent_id: A category is never its own ancestor.
+    %% rule review_after_purchase access on REVIEW: #draft A customer writes a `REVIEW` only for a `PRODUCT` that one of their orders contains.
+    %% rule review_after_purchase why: Asked for by marketing. Still open: does an order that was returned count?
 
     %% ---- Customers
     CUSTOMER ||--o{ ADDRESS : "has"

@@ -1753,7 +1753,7 @@ mod tests {
         let d = parse(crate::source::EXAMPLE);
         assert!(check(&d).is_empty(), "{:#?}", check(&d));
         assert!(d.warnings.is_empty(), "{:?}", d.warnings);
-        assert_eq!((d.rules.rules.len(), d.rules.lifecycles.len()), (15, 1));
+        assert_eq!((d.rules.rules.len(), d.rules.lifecycles.len()), (18, 1));
         let rule = |id: &str| d.rules.rules.iter().position(|r| r.id == id).unwrap_or_else(|| panic!("no {id}"));
         let ix = index(&d);
         assert_eq!(ix.reach[rule("append_only")].len(), 4, "every #append-only entity");
@@ -1762,6 +1762,19 @@ mod tests {
         let ids: Vec<&str> = ix.of_entity[payment].iter().map(|(r, _)| d.rules.rules[*r].id.as_str()).collect();
         assert_eq!(ids, ["refund_cap", "refund_only_captured"]);
         assert!(!crate::source::EXAMPLE.lines().any(|l| l.contains("%% rule") && l.contains("CART_ITEM")), "the diff test fixture drops such lines");
+        // It is the demonstration: every kind of rule, and every way to say what a rule is about.
+        for kind in Kind::ALL {
+            assert!(d.rules.rules.iter().any(|r| r.kind == kind), "no {} rule", kind.name());
+        }
+        assert!(d.rules.rules[rule("personal_data")].targets.is_empty(), "a rule about the whole model");
+        assert_eq!(d.rules.rules[rule("catalog_public")].targets, [Target::Group("Catalog".into())]);
+        assert_eq!(ix.reach[rule("catalog_public")].len(), 9, "every member of the group");
+        assert_eq!(d.rules.rules[rule("order_addresses")].targets.len(), 2, "several fields");
+        // Tags of a rule, one that only classifies and one that means something, and a rule
+        // that refers to another.
+        assert_eq!(d.rules.rules[rule("pii_erasure")].tags, ["gdpr"]);
+        assert_eq!(d.rules.rules[rule("review_after_purchase")].tags, ["draft"]);
+        assert!(d.rules.rules[rule("pii_erasure")].why.iter().any(|w| rule_refs(w) == ["personal_data"]));
     }
 
     #[test]
