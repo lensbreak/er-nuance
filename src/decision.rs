@@ -243,6 +243,9 @@ pub(crate) fn parse_case(body: &str) -> Result<Case, String> {
     if right.is_empty() {
         return Err("a case needs an outcome after `=>`: `name=value`".to_owned());
     }
+    if let Some(tok) = toks.iter().find(|t| t.len() > 1 && t.ends_with(',')) {
+        return Err(format!("`{tok}`: conditions and outcomes are separated by spaces, not commas"));
+    }
     let mut case = Case { otherwise: left.len() == 1 && left[0] == "otherwise", ..Default::default() };
     if left.is_empty() {
         return Err("a case needs conditions before `=>`, or `otherwise`".to_owned());
@@ -545,9 +548,17 @@ pub(crate) fn check(d: &Diagram, rule: &Rule, out: &mut Vec<Finding>) {
 
     // What every name stands for. A name is reported once.
     let mut reported: Vec<String> = Vec::new();
+    // A name that stands for nothing because a target of the rule names a field that does not
+    // exist: the target is reported, the name is not, and nothing more can be said of the table.
+    let broken_target = |name: &str| rule.targets.iter().any(|t| matches!(t, Target::Field(e, f) if f == name && !d.entity_index(e).is_some_and(|e| d.entities[e].attributes.iter().any(|a| a.name == *f))));
+    let mut unresolved = false;
     let mut resolve = |name: &str, line: usize, found: &mut dyn FnMut(Code, usize, String)| -> Key {
         let b = bound(d, rule, name);
         let message = match &b {
+            Bound::Unknown if broken_target(name) => {
+                unresolved = true;
+                None
+            }
             Bound::Unknown => Some((UnknownName, format!("`{name}` is not a field of a target of `{}`, a `definition` or an outcome of another decision: name the field in `on`, write `ENTITY.field`, or define the term", rule.id))),
             Bound::Ambiguous(fields) => Some((AmbiguousName, format!("`{name}` could be {}: write the one you mean", fields.join(" or ")))),
             Bound::Missing(code, what) => Some((*code, format!("in a case of `{}`: {what}", rule.id))),
@@ -633,8 +644,9 @@ pub(crate) fn check(d: &Diagram, rule: &Rule, out: &mut Vec<Finding>) {
             }
         }
     }
-    if out.len() > before {
-        // What is wrong so far makes overlaps and gaps meaningless.
+    if out.len() > before || unresolved || rule.unread_cases > 0 {
+        // What is wrong so far makes overlaps and gaps meaningless: so does a name that stands
+        // for nothing, and a case line that could not be read (each is reported where it is).
         return;
     }
     let mut found = |code, line, message: String| out.push(Finding::new(code, line, message).about(rule));
@@ -651,7 +663,7 @@ pub(crate) fn check(d: &Diagram, rule: &Rule, out: &mut Vec<Finding>) {
     let fallback = cases.iter().any(|c| c.otherwise);
     let mut hit = vec![false; cases.len()];
     let mut pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
-    let mut gaps: (usize, Option<String>) = (0, None);
+    let mut gaps: (usize, Option<Vec<Sample>>) = (0, None);
     let mut combo: Vec<Sample> = Vec::with_capacity(inputs.len());
     for n in 0..total {
         combo.clear();
@@ -680,16 +692,29 @@ pub(crate) fn check(d: &Diagram, rule: &Rule, out: &mut Vec<Finding>) {
         }
         if matching.is_empty() && !fallback {
             gaps.0 += 1;
-            gaps.1.get_or_insert_with(|| witness(&inputs, &combo));
+            gaps.1.get_or_insert_with(|| combo.clone());
         }
     }
-    if let (n, Some(at)) = gaps {
+    if let (n, Some(combo)) = gaps {
         let more = match n - 1 {
             0 => String::new(),
             1 => " (and 1 more combination)".to_owned(),
             more => format!(" (and {more} more combinations)"),
         };
-        found(Gap, rule.line, format!("no case of `{}` matches {at}{more}, and there is no `otherwise`", rule.id));
+        // A field without a list of options can hold any value: that is why there is a gap, and
+        // closing the list is the other way to close the gap.
+        let open = inputs.iter().zip(&combo).zip(&reps).find_map(|((input, sample), reps)| {
+            let (Key::Field(e, a), Sample::Text(None)) = (&input.key, sample) else { return None };
+            let (entity, attr) = (&d.entities[*e], &d.entities[*e].attributes[*a]);
+            let named: Vec<String> = reps.iter().filter_map(|s| if let Sample::Text(Some(t)) = s { Some(t.clone()) } else { None }).collect();
+            let list = if named.len() > 1 { named.join(" | ") } else { "a | b | c".to_owned() };
+            Some(format!(
+                ": `{}.{}` has no closed list of options, so it can hold any value. Write its options as the comment of the field (`{} {} \"{list}\"`), or add an `otherwise` case",
+                entity.id, attr.name, attr.ty, attr.name
+            ))
+        });
+        let at = witness(&inputs, &combo);
+        found(Gap, rule.line, format!("no case of `{}` matches {at}{more}, and there is no `otherwise`{}", rule.id, open.unwrap_or_default()));
     }
     for (c, _) in hit.iter().enumerate().filter(|(c, hit)| !**hit && !cases[*c].otherwise) {
         found(DeadCase, cases[c].line, "this case can never match: its conditions exclude each other or a value that does not exist".to_owned());
@@ -840,11 +865,49 @@ mod tests {
             ("points=5..1 => tier=a", "empty"),
             ("points=a..b => tier=a", "two plain numbers"),
             ("points= => tier=a", "no value"),
+            ("points<5, vip=true => tier=a", "not commas"),
+            ("points<5 => tier=a, note=b", "not commas"),
         ];
         for (body, part) in cases {
             let err = parse_case(body).unwrap_err();
             assert!(err.contains(part), "{body}: {err}");
         }
+    }
+
+    #[test]
+    fn one_cause_gives_one_finding() {
+        // A case line that cannot be read leaves a hole in the table: the hole is not reported
+        // as a gap, nor is the example that falls into it.
+        let d = table_on("ACCOUNT.tier, ACCOUNT.points", &[
+            "case: points < 10 => tier=bronze",
+            "case: points>=10 => tier=gold",
+            "example: points=5 => tier=bronze",
+        ]);
+        assert_eq!(found(&d), [("malformed", RULE + 1)], "{:?}", rules::check(&d));
+        assert_eq!((d.rules.rules[0].cases.len(), d.rules.rules[0].unread_cases), (1, 1));
+        // A target names a field that is not there: the names of the table that mean it are
+        // not reported again, and the table is left alone.
+        let d = table_on("ACCOUNT.tier, ACCOUNT.poins", &["case: poins<10 => tier=bronze"]);
+        assert_eq!(found(&d), [("unknown-field", RULE)], "{:?}", rules::check(&d));
+        // A name that no target explains is still reported.
+        let d = table_on("ACCOUNT.tier", &["case: poins<10 => tier=bronze", "case: otherwise => tier=gold"]);
+        assert_eq!(found(&d), [("unknown-name", RULE + 1)]);
+    }
+
+    #[test]
+    fn a_gap_on_a_field_without_options_says_how_to_close_the_list() {
+        let d = table_on("ACCOUNT.tier, ORDER.country", &["case: country=CH => tier=gold", "case: country=DE|AT => tier=silver"]);
+        let f = rules::check(&d);
+        assert_eq!(found(&d), [("gap", RULE)]);
+        assert_eq!(
+            f[0].message,
+            "no case of `tab` matches country=<any other value>, and there is no `otherwise`: `ORDER.country` has no closed list of options, so it can hold any value. Write its options as the comment of the field (`string country \"CH | DE | AT\"`), or add an `otherwise` case"
+        );
+        // One value named: there is no list to propose. A gap between numbers needs no such advice.
+        let d = table_on("ACCOUNT.tier, ORDER.country", &["case: country=CH => tier=gold"]);
+        assert!(rules::check(&d)[0].message.ends_with("(`string country \"a | b | c\"`), or add an `otherwise` case"));
+        let d = table_on("ACCOUNT.tier, ACCOUNT.points", &["case: points<10 => tier=bronze"]);
+        assert!(rules::check(&d)[0].message.ends_with("and there is no `otherwise`"), "{:?}", rules::check(&d));
     }
 
     #[test]

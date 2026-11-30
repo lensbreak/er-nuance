@@ -197,15 +197,18 @@ them in what it writes, and a check says when model, rules and code have drifted
 ernuance context schema.mmd                  # the map: every entity and every rule in a line
 ernuance context schema.mmd ORDER PAYMENT    # these entities, every rule that reaches them, their neighbours
 ernuance check schema.mmd --deny-warnings    # FILE:LINE: error[code]: message; exit status 1 on findings
-ernuance trace schema.mmd --in src --strict  # which code cites which rule, and what nothing cites
-ernuance trace schema.mmd --since main       # the rules that changed since main, with the code citing them
+ernuance context schema.mmd --rule refund_cap  # one rule, read back: what it reaches and refers to
+ernuance trace schema.mmd --in src --strict  # which code cites which rule; fails when nothing cites one
+ernuance trace schema.mmd --in src --strict --since main  # asks only for rules added or changed since main,
+                                             # and lists the code that cites a changed rule
 ernuance export schema.mmd --format md       # the rulebook as Markdown; without --format, the model as JSON
-ernuance guide                               # the reference, ending with the loop for coding agents
+ernuance guide                               # the reference, starting with the loop for coding agents
 ```
 
 Code cites a rule in a comment: `-- rule:refund_cap` in the migration, `// rule:refund_cap` in the
-code that enforces it and in its test. Every command takes `-o FILE` and then writes UTF-8 itself;
-prefer it to `>` in Windows PowerShell, which re-encodes what a program prints.
+code that enforces it and in its test. A rule that is written down but not built yet is tagged
+`#draft`. Every command takes `-o FILE` and then writes UTF-8 itself; prefer it to `>` in Windows
+PowerShell, which re-encodes what a program prints.
 
 ## Diff mode
 

@@ -62,11 +62,13 @@ that could fail silently produces a finding instead.
   is that entity; otherwise every split at a dot is tried and the one that gives an existing entity
   and field wins.
 - Statement: one sentence on one line, ending in punctuation; markup as in descriptions. Leading
-  `#tags` classify the rule and stay out of the diagram's tag list. `#untraced` and `#draft` exempt
-  it from tracing; `#first-match` is reserved.
+  `#tags` classify the rule and stay out of the diagram's tag list. `#draft` (written down, not
+  settled or not built yet) and `#untraced` (enforced where `trace` does not look) exempt it from
+  tracing; `#first-match` is reserved.
 - Mentions: backticked `ENTITY`, `ENTITY.field` and `ENTITY.field=value` in a statement count as
   affected, follow renames made in the app, and are checked. `rule:<id>` in a text refers to another
-  rule and must resolve. Other backticked text is code.
+  rule and must resolve. Other backticked text is code, except a near-miss of an entity id, which
+  is reported: with a misspelt mention the rule would silently stop reaching the entity.
 - Detail lines carry the id of their rule and directly follow it.
 - Lifecycle: `[*] --> state` names an initial state (several are allowed), so line order means
   nothing; `state --> [*]` marks an end. A label is allowed on a single transition only. States are
@@ -138,11 +140,21 @@ without `on`, `->` for `-->`, spaces or `==` in a condition, `else` for `otherwi
 | Level | Codes |
 |---|---|
 | error | `malformed`, `unknown-kind`, `duplicate-rule`, `unknown-rule`, `unknown-entity`, `unknown-field`, `unknown-tag`, `unknown-group`, `unknown-option`, `value-conflict`, `not-a-decision`, `unknown-name`, `ambiguous-name`, `outputs-differ`, `not-numeric`, `conflicting-cases`, `example-mismatch` |
-| warning | `overlapping-cases`, `gap`, `dead-case`, `decision-without-cases`, `no-initial-state`, `unused-option`, `unreachable-state`, `stale-mention`, `wrapped-line`, `detached-line`, `unknown-directive`, `outside-diagram`, `inside-block` |
+| warning | `overlapping-cases`, `gap`, `dead-case`, `decision-without-cases`, `no-initial-state`, `unused-option`, `unreachable-state`, `stale-mention`, `wrapped-line`, `detached-line`, `suspect-tag`, `unknown-directive`, `outside-diagram`, `inside-block` |
 | note | `not-analysed` |
 
 - `value-conflict`: two derivation or decision rules determine the same field.
 - `wrapped-line`: a statement without closing punctuation, i.e. wrapped onto a second line and lost.
+- `stale-mention`: a backticked `ENTITY.field` whose field is gone, or backticked text that is a
+  near-miss of an entity (an alias; a dotted name close to an id; a single word close to an id and
+  written like it, so `REFUNDS` next to `REFUND` but not the status `refunded`).
+- `suspect-tag`: a tag that does not do what it seems to: after or inside the statement, a
+  near-miss of `#draft` or `#untraced`, or the reserved `#first-match`.
+- One cause gives one finding where the checker can tell: a table with a `case` line that cannot
+  be read is not analysed, a missing field is reported as the target and not again as a mention or
+  as a name of the table, and a detail line of an unknown rule does not detach the lines after it.
+- A `gap` whose witness is "any other value" of a field without a closed option list says so and
+  shows the list to write.
 - `unknown-directive`: a near-miss of the two keywords (`%% Rule …`, `%% rules …`,
   `%% why refund_cap: …`). A comment that merely starts with `rule ` or `lifecycle ` and has no rule
   shape is this warning, never an error.
@@ -196,7 +208,7 @@ without `on`, `->` for `-->`, spaces or `==` in a condition, `else` for `otherwi
 ernuance check FILE [--format text|json] [--deny-warnings]
 ernuance export FILE [--format json|md]
 ernuance context FILE [ENTITY|ENTITY.field]… [--tag TAG]… [--group NAME]… [--rule ID]…
-ernuance trace FILE [--in PATH]… [--since REV] [--marker rule:] [--strict] [--format text|json]
+ernuance trace FILE [--in PATH]… [--since REV] [--strict] [--places] [--marker rule:] [--format text|json]
 ernuance guide
 ```
 
@@ -207,8 +219,10 @@ ernuance guide
   PowerShell re-encodes what a program prints into a pipe or a redirect.
 - `context` prints the named entities with fields and relationships, their neighbours, and every
   rule, lifecycle and table reaching them, with the rules about the whole model and the rules those
-  refer to (a term in a table, `rule:<id>` in a text). Without a selection it prints the map: every
-  entity and rule in a line. An unknown name is an error that says what is close.
+  refer to (a term in a table, `rule:<id>` in a text). `--rule ID` alone prints that rule, what it
+  refers to and the entities it names in a line each: the way to read a rule back. Without a
+  selection it prints the map: every entity and rule in a line. An unknown name is an error that
+  says what is close.
 - `export` prints the model as JSON (entities with fields and the rules reaching them,
   relationships, groups, rules with what each reaches and how, lifecycles, findings) or the rules as
   a Markdown rulebook, each under what it is filed on, decision tables as tables.
@@ -217,8 +231,10 @@ ernuance guide
   naming no rule is `error[unknown-marker]`; a rule without a marker is `warning[untraced]`, an
   error with `--strict` (`definition`, `#untraced` and `#draft` are exempt). The word after the
   marker is read as far as it goes. `--since REV` lists the rules added, changed or removed since
-  REV with their marker locations.
-- `guide` prints `docs/rules.md`, which ends with the loop for coding agents.
+  REV with their marker locations; with it, `--strict` asks only for the rules added or changed
+  since REV, so a project can start with rules that nothing cites yet. `--places` prints where each
+  rule is cited. Notes: a `#draft` rule that is cited; a diagram that `check` rejects.
+- `guide` prints `docs/rules.md`, which starts with the loop for coding agents.
 
 ## Fixes found on the way
 

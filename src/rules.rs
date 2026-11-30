@@ -136,6 +136,9 @@ pub struct Rule {
     pub examples: Vec<Example>,
     /// The table of a decision: one case per `case` line.
     pub cases: Vec<crate::decision::Case>,
+    /// How many `case` lines could not be read. The table is then not complete, and what follows
+    /// from it (gaps, examples) is not reported.
+    pub unread_cases: usize,
     /// The 0-based file line of the `%% rule` line.
     pub line: usize,
 }
@@ -228,6 +231,7 @@ pub enum Code {
     UnreachableState,
     WrappedLine,
     DetachedLine,
+    SuspectTag,
     UnknownDirective,
     OutsideDiagram,
     InsideBlock,
@@ -236,7 +240,7 @@ pub enum Code {
 impl Code {
     /// Every code, in the order of the reference.
     #[cfg(test)]
-    const ALL: [Self; 31] = [
+    const ALL: [Self; 32] = [
         Self::Malformed,
         Self::UnknownKind,
         Self::DuplicateRule,
@@ -265,6 +269,7 @@ impl Code {
         Self::UnreachableState,
         Self::WrappedLine,
         Self::DetachedLine,
+        Self::SuspectTag,
         Self::UnknownDirective,
         Self::OutsideDiagram,
         Self::InsideBlock,
@@ -300,6 +305,7 @@ impl Code {
             Self::UnreachableState => "unreachable-state",
             Self::WrappedLine => "wrapped-line",
             Self::DetachedLine => "detached-line",
+            Self::SuspectTag => "suspect-tag",
             Self::UnknownDirective => "unknown-directive",
             Self::OutsideDiagram => "outside-diagram",
             Self::InsideBlock => "inside-block",
@@ -319,6 +325,7 @@ impl Code {
             | Self::UnreachableState
             | Self::WrappedLine
             | Self::DetachedLine
+            | Self::SuspectTag
             | Self::UnknownDirective
             | Self::OutsideDiagram
             | Self::InsideBlock => Severity::Warning,
@@ -652,11 +659,17 @@ pub(crate) fn entity_or_field(tok: &str, d: &Diagram) -> Target {
 
 /// A target as written in an `on` list.
 pub(crate) fn target(tok: &str, d: &Diagram) -> Result<Target, String> {
+    // `on ORDER.total #draft:` — a tag of the rule that stands before the colon.
+    let tags_of_the_rule = "tags of the rule go after the `:`, before the statement: `...: #draft The ...`";
     if tok.starts_with('#') {
         return match split_tags(tok) {
             (mut tags, rest) if tags.len() == 1 && rest.is_empty() => Ok(Target::Tag(tags.remove(0))),
+            (tags, rest) if tags.len() > 1 && rest.is_empty() => Err(format!("`{tok}`: a rule is about one `#tag`; {tags_of_the_rule}")),
             _ => Err(format!("`{tok}` is not a tag: use letters, digits, `_` and `-` after the `#`")),
         };
+    }
+    if tok.split_whitespace().skip(1).any(|w| w.starts_with('#')) {
+        return Err(format!("`{tok}`: {tags_of_the_rule}"));
     }
     if let ("group", name) = split_word(tok)
         && !name.is_empty()
@@ -707,6 +720,38 @@ pub(crate) fn mentions(text: &str, d: &Diagram) -> Vec<Mention> {
                 }
                 _ => None,
             }
+        })
+        .collect()
+}
+
+/// Backticked text in a statement that is no mention but looks like a slip of one: what stands
+/// where the entity would be is the alias of an entity, or close to an entity id. Each as (the
+/// text as written, the part that should name an entity). Text with a dot is read as
+/// `ENTITY.field`. A single word counts only when it is written like the id it resembles: next
+/// to an entity `REFUND`, `REFUNDS` is a slip and the status `refunded` is code.
+fn near_mentions<'a>(text: &'a str, d: &Diagram) -> Vec<(&'a str, String)> {
+    let word = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || "_-.".contains(c));
+    let shouts = |s: &str| !s.chars().any(char::is_lowercase);
+    let ids = || d.entities.iter().map(|e| e.id.as_str());
+    code_spans(text)
+        .into_iter()
+        .filter_map(|span| {
+            let code = &text[span];
+            let path = code.split_once('=').map_or(code, |(p, _)| p);
+            let (entity, dotted) = match entity_or_field(path, d) {
+                Target::Entity(e) => (e, false),
+                Target::Field(e, _) => (e, true),
+                _ => return None,
+            };
+            if !word(path) || d.entity_index(&entity).is_some() {
+                return None;
+            }
+            let alias = d.entities.iter().any(|e| e.label.as_deref() == Some(entity.as_str()));
+            // An id of one or two letters is close to every short word.
+            let close = closest(&entity, ids()).is_some_and(|id| {
+                (id.chars().count() > 3 || id.eq_ignore_ascii_case(&entity)) && (dotted || shouts(&entity) == shouts(id))
+            });
+            (alias || close).then_some((code, entity))
         })
         .collect()
 }
@@ -788,7 +833,7 @@ pub(crate) fn rule_refs(text: &str) -> Vec<&str> {
 }
 
 /// The options of a field when its comment is a closed option list (`"a | b | c"`, no `...`).
-fn options(a: &Attribute) -> Option<Vec<String>> {
+pub(crate) fn options(a: &Attribute) -> Option<Vec<String>> {
     let list = a.enum_options()?;
     let options: Vec<String> = list.split(" | ").map(str::to_owned).collect();
     (!options.iter().any(|o| o == "...")).then_some(options)
@@ -837,6 +882,26 @@ pub(crate) fn hint<'a>(word: &str, candidates: impl IntoIterator<Item = &'a str>
 fn ends_like_a_sentence(text: &str) -> bool {
     let end = text.trim_end().trim_end_matches([')', ']', '"', '\'', '`', '”', '’', '»', '*']);
     end.ends_with(['.', '!', '?', '。', '…'])
+}
+
+/// The tags that change what is done with a rule; any other tag only classifies it.
+/// `#first-match` is reserved for tables whose cases are tried in order.
+const RULE_TAGS: [&str; 3] = ["draft", "untraced", "first-match"];
+
+/// The `#tags` that stand after the end of a statement, where they are only text, and the
+/// statement without them.
+fn trailing_tags(text: &str) -> (Vec<String>, &str) {
+    let (mut tags, mut rest) = (Vec::new(), text.trim_end());
+    loop {
+        let start = rest.char_indices().rev().find(|(_, c)| c.is_whitespace()).map_or(0, |(i, c)| i + c.len_utf8());
+        match split_tags(&rest[start..]) {
+            (mut t, left) if start > 0 && t.len() == 1 && left.is_empty() => {
+                tags.append(&mut t);
+                rest = rest[..start].trim_end();
+            }
+            _ => return (tags, rest),
+        }
+    }
 }
 
 /// The leading `#tags` of a statement, and the statement.
@@ -890,10 +955,31 @@ pub(crate) fn fold(lines: Vec<(usize, Directive)>, d: &Diagram) -> Rules {
             found(Malformed, line, about, format!("a `#tag` or `group` target stands alone: split rule `{id}` or name the entities"));
         }
         let (tags, statement) = leading_tags(text);
+        let (after, sentence) = trailing_tags(statement);
         if statement.is_empty() {
             found(Malformed, line, about, format!("rule `{id}` has no statement after the `:`"));
-        } else if !ends_like_a_sentence(statement) {
+        } else if !ends_like_a_sentence(sentence) && !ends_like_a_sentence(statement) {
             found(WrappedLine, line, about, format!("the statement of `{id}` does not end in `.`, `!` or `?`: a statement stays on one line, a second line is lost"));
+        }
+        // Tags that do not do what they seem to: in the wrong place, or almost one of the tags
+        // that mean something.
+        let before = "tags of a rule go before the statement";
+        for tag in &after {
+            found(SuspectTag, line, about, format!("`#{tag}` stands after the statement, where it is only text: {before}, `...: #{tag} The ...`"));
+        }
+        for tag in split_tags(sentence).0.iter().filter(|t| RULE_TAGS.contains(&t.as_str())) {
+            found(SuspectTag, line, about, format!("`#{tag}` inside the statement is only text: {before}, `...: #{tag} The ...`"));
+        }
+        for tag in &tags {
+            match closest(tag, RULE_TAGS) {
+                _ if tag == "first-match" => {
+                    found(SuspectTag, line, about, "`#first-match` is reserved and changes nothing yet: cases are exclusive, whatever their order".to_owned());
+                }
+                Some(meant) if meant != tag => {
+                    found(SuspectTag, line, about, format!("`#{tag}` only classifies the rule; did you mean `#{meant}`?"));
+                }
+                _ => {}
+            }
         }
         rules.push(Rule { id: id.clone(), kind, targets: resolved, text: statement.to_owned(), tags, line, ..Default::default() });
     }
@@ -957,6 +1043,10 @@ pub(crate) fn fold(lines: Vec<(usize, Directive)>, d: &Diagram) -> Rules {
         };
         let Some(r) = rules.iter().position(|r| r.id == *id) else {
             found(UnknownRule, line, None, format!("`{word}` names rule `{id}`, which is not declared{}", hint(id, ids.iter().map(String::as_str))));
+            // It stands where a line of a rule would: the lines after it still follow that rule.
+            for n in next.iter_mut().filter(|n| **n == line) {
+                *n += 1;
+            }
             continue;
         };
         let about = Some(id.as_str());
@@ -970,6 +1060,7 @@ pub(crate) fn fold(lines: Vec<(usize, Directive)>, d: &Diagram) -> Rules {
         }
         if let Directive::Case { case: Err(why), .. } = &dir {
             found(Malformed, line, about, why.clone());
+            rules[r].unread_cases += 1;
         }
         match dir {
             Directive::Why { text, .. } => rules[r].why.push(text),
@@ -996,16 +1087,22 @@ pub(crate) fn domain(d: &Diagram, e: usize, a: usize) -> Option<Vec<String>> {
     options(attr).or_else(lifecycle).or_else(boolean)
 }
 
+/// What `name` may be meant to be when it is no entity: the alias of one, or a slip of an id.
+/// `; did you mean `X`?`, or nothing.
+pub(crate) fn entity_hint(d: &Diagram, name: &str) -> String {
+    match d.entities.iter().find(|e| e.label.as_deref() == Some(name)) {
+        Some(e) => format!("; `{name}` is shown for the entity `{}`: use its id", e.id),
+        None => hint(name, d.entities.iter().map(|e| e.id.as_str())),
+    }
+}
+
 /// Every finding about the rules of `d`: what could not be read, and what does not fit the model.
 pub fn check(d: &Diagram) -> Vec<Finding> {
     use Code::*;
     let rules = &d.rules.rules;
     let mut out = d.rules.problems.clone();
     let ids = || rules.iter().map(|r| r.id.as_str());
-    let entity_hint = |name: &str| match d.entities.iter().find(|e| e.label.as_deref() == Some(name)) {
-        Some(e) => format!("; `{name}` is shown for the entity `{}`: use its id", e.id),
-        None => hint(name, d.entities.iter().map(|e| e.id.as_str())),
-    };
+    let entity_hint = |name: &str| entity_hint(d, name);
     let field_hint = |e: usize, field: &str| hint(field, d.entities[e].attributes.iter().map(|a| a.name.as_str()));
     let mut found = |code, r: &Rule, message: String| out.push(Finding::new(code, r.line, message).about(r));
     for r in rules {
@@ -1030,7 +1127,10 @@ pub fn check(d: &Diagram) -> Vec<Finding> {
         for m in mentions(&r.text, d) {
             let (Some(field), Some(e)) = (&m.field, d.entity_index(&m.entity)) else { continue };
             let Some(a) = d.entities[e].attributes.iter().position(|a| a.name == *field) else {
-                found(StaleMention, r, format!("rule `{}` mentions `{}.{field}`, but `{}` has no such field{}", r.id, m.entity, m.entity, field_hint(e, field)));
+                // As a target the same field is reported already.
+                if !r.targets.contains(&Target::Field(m.entity.clone(), field.clone())) {
+                    found(StaleMention, r, format!("rule `{}` mentions `{}.{field}`, but `{}` has no such field{}", r.id, m.entity, m.entity, field_hint(e, field)));
+                }
                 continue;
             };
             if let (Some(value), Some(options)) = (&m.value, domain(d, e, a))
@@ -1038,6 +1138,10 @@ pub fn check(d: &Diagram) -> Vec<Finding> {
             {
                 found(UnknownOption, r, format!("rule `{}`: `{value}` is not an option of `{}.{field}` ({}){}", r.id, m.entity, options.join(" | "), hint(value, options.iter().map(String::as_str))));
             }
+        }
+        // A slip in a mention is silent otherwise: the rule would no longer reach the entity.
+        for (code, entity) in near_mentions(&r.text, d) {
+            found(StaleMention, r, format!("rule `{}` has `{code}` in backticks: `{entity}` is no entity, so this is taken as code and not as a mention{}", r.id, entity_hint(&entity)));
         }
         let texts = std::iter::once(&r.text).chain(&r.why).chain(r.examples.iter().map(|e| &e.text));
         for id in texts.flat_map(|t| rule_refs(t)) {
@@ -1468,6 +1572,71 @@ mod tests {
         assert!(found[0].message.contains("did you mean `status`"), "{}", found[0].message);
         assert!(found[1].message.contains("did you mean `captured`"), "{}", found[1].message);
         assert_eq!(found[0].code.severity(), Severity::Warning);
+    }
+
+    #[test]
+    fn a_slip_in_a_mention_is_reported_and_code_is_left_alone() {
+        // Without the warning the rule would silently stop reaching the entity.
+        let slips = [
+            ("`PAYMNT`", "`PAYMNT` is no entity, so this is taken as code and not as a mention; did you mean `PAYMENT`?"),
+            ("`PAYMNT.amount`", "`PAYMNT` is no entity, so this is taken as code and not as a mention; did you mean `PAYMENT`?"),
+            ("`payments.amount`", "`payments` is no entity, so this is taken as code and not as a mention; did you mean `PAYMENT`?"),
+            ("`REFUNDS.amount=5`", "`REFUNDS` is no entity, so this is taken as code and not as a mention; did you mean `REFUND`?"),
+            ("`Person`", "not as a mention; `Person` is shown for the entity `p`: use its id"),
+        ];
+        for (code, part) in slips {
+            let d = with(&[&format!("rule aaa invariant on REFUND: About {code} too.")]);
+            let found = check(&d);
+            assert_eq!(found.iter().map(|f| f.code.name()).collect::<Vec<_>>(), ["stale-mention"], "{code}: {found:?}");
+            assert!(found[0].message.ends_with(part) && found[0].message.starts_with(&format!("rule `aaa` has {code} in backticks: ")), "{}", found[0].message);
+            assert_eq!(index(&d).reach[0].len(), 1, "it reaches only what it is filed on");
+        }
+        // Code: a status next to the entity REFUND, a word next to the short id `p`, a field of
+        // nothing in the model, an expression, an entity that is simply not there.
+        let d = with(&["rule aaa invariant on REFUND: Not `refunded`, `q`, `auth.uid`, `a + b`, `psp_reference` or `INVOICE`."]);
+        assert_eq!(codes(&d), [] as [&str; 0], "{:?}", check(&d));
+        // The field of a target that is not there is reported once, as the target.
+        let d = with(&["rule aaa invariant on PAYMENT.amout: `PAYMENT.amout` is positive."]);
+        assert_eq!(codes(&d), ["unknown-field"]);
+    }
+
+    #[test]
+    fn tags_in_the_wrong_place_or_almost_right_are_reported() {
+        let cases = [
+            ("on REFUND: A refund has an amount. #draft", "`#draft` stands after the statement"),
+            ("on REFUND: A refund has an amount #draft.", "`#draft` stands after the statement"),
+            ("on REFUND: A refund has an amount. #finance #draft", "stands after the statement"),
+            ("on REFUND: This stays #draft until legal confirms it.", "`#draft` inside the statement is only text"),
+            ("on REFUND: #untracked A refund has an amount.", "`#untracked` only classifies the rule; did you mean `#untraced`?"),
+            ("on REFUND: #Draft A refund has an amount.", "did you mean `#draft`?"),
+            ("on REFUND: #first-match A refund has an amount.", "`#first-match` is reserved and changes nothing yet"),
+        ];
+        for (rest, part) in cases {
+            let d = with(&[&format!("rule aaa invariant {rest}")]);
+            let found = check(&d);
+            assert!(found.iter().all(|f| f.code.name() == "suspect-tag") && !found.is_empty(), "{rest}: {found:?}");
+            assert!(found[0].message.contains(part), "{rest}: {}", found[0].message);
+            assert_eq!(found[0].code.severity(), Severity::Warning);
+        }
+        // Where they belong, and a tag of the model inside a sentence.
+        let d = with(&["rule aaa invariant on REFUND: #draft #finance #untraced Rows tagged #ledger are kept."]);
+        assert_eq!(codes(&d), [] as [&str; 0], "{:?}", check(&d));
+        assert_eq!(d.rules.rules[0].tags, ["draft", "finance", "untraced"]);
+        // Before the colon a tag is neither a target nor a tag of the rule.
+        for head in ["on PAYMENT.amount #draft", "on #ledger #draft"] {
+            let found = check(&with(&[&format!("rule aaa invariant {head}: A.")]));
+            assert_eq!(found[0].code.name(), "malformed", "{head}");
+            assert!(found[0].message.contains("tags of the rule go after the `:`"), "{head}: {}", found[0].message);
+        }
+    }
+
+    #[test]
+    fn a_line_of_a_rule_that_is_not_there_does_not_part_the_lines_around_it() {
+        let d = with(&["rule aaa invariant on REFUND: One.", "rule aab why: Because.", "rule aaa accepts: x", "rule aaa rejects: y"]);
+        let found = check(&d);
+        assert_eq!(found.iter().map(|f| (f.code.name(), f.line - FIRST)).collect::<Vec<_>>(), [("unknown-rule", 1)], "{found:?}");
+        assert!(found[0].message.contains("did you mean `aaa`"), "{}", found[0].message);
+        assert_eq!(d.rules.rules[0].examples.len(), 2);
     }
 
     #[test]

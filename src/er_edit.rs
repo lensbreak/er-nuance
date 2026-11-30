@@ -880,7 +880,7 @@ mod tests {
         assert_eq!(codes(&out), ["unknown-entity", "unknown-tag"]);
         let out = run(RULED, set_field(RULED, "A", 1, "name", None));
         assert!(out.contains("on A.name, B:"), "{out}");
-        assert_eq!(codes(&out), ["unknown-field", "stale-mention", "unknown-tag"]);
+        assert_eq!(codes(&out), ["unknown-field", "unknown-tag"], "the field is reported once, as a target");
     }
 
     #[test]
